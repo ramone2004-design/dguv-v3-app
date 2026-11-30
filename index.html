@@ -56,7 +56,7 @@
   .card .big { font-size: 22px; font-weight: 700; }
   h2.sec { font-size: 18px; margin: 0; flex: 1; }
   .head.abstand { margin-top: 28px; }
-  body.gesperrt #cloudBtn, body.gesperrt #lockBtn, body.gesperrt #scanBtn, body.gesperrt .bottom, body.gesperrt nav.crumbs { display: none; }
+  body.gesperrt #cloudBtn, body.gesperrt #lockBtn, body.gesperrt #nutzerBtn, body.gesperrt #scanBtn, body.gesperrt .bottom, body.gesperrt nav.crumbs { display: none; }
   .sperre { max-width: 420px; margin: 24px auto; background: var(--card); border: 1px solid var(--line);
     border-radius: 14px; padding: 24px 20px; text-align: center; }
   .sperre h1 { font-size: 22px; margin: 6px 0 8px; }
@@ -153,6 +153,21 @@
     .row { flex-direction: column; align-items: stretch; padding: 0 0 8px; }
     .actions { padding: 0 12px; justify-content: flex-start; }
   }
+  /* Nutzer, Unterschrift, Umschalter Meine/Alle */
+  #nutzerBtn { max-width: 34vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .unterschriftfeld { display: block; width: 100%; aspect-ratio: 3 / 1; background: #fff; border: 1px solid var(--line);
+    border-radius: 8px; touch-action: none; margin: 4px 0 8px; cursor: crosshair; }
+  .umschalter { flex-basis: 100%; }
+  .umschalter > span { display: inline-flex; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: var(--card); }
+  .umschalter button { border: 0; border-radius: 0; min-height: 36px; }
+  .umschalter button + button { border-left: 1px solid var(--line); }
+  .umschalter button.aktiv { background: var(--accent); color: var(--accent-text); font-weight: 600; }
+  .nutzerliste { display: grid; gap: 10px; margin: 16px 0; }
+  .nutzerliste button { text-align: left; font-weight: 600; min-height: 52px; }
+  .toast { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(84px + env(safe-area-inset-bottom)); z-index: 50;
+    width: max-content; max-width: calc(100vw - 32px); background: var(--text); color: var(--card); padding: 10px 14px;
+    border-radius: 10px; font-size: 14px; box-shadow: 0 4px 16px rgba(0,0,0,.25); cursor: pointer; }
+  .ubild { display: block; max-width: 100%; max-height: 70px; background: #fff; border: 1px solid var(--line); border-radius: 6px; padding: 4px; margin-top: 4px; }
 </style>
 </head>
 <body>
@@ -160,6 +175,7 @@
   <div class="wrap">
     <div class="topbar">
       <a class="brand" href="#/">DGUV <span>V3</span> Prüfungen</a>
+      <button class="small" id="nutzerBtn" title="Angemeldeter Nutzer – wechseln oder Profil bearbeiten" hidden>👤</button>
       <button class="small" id="scanBtn" title="QR-Code an einem Gerät scannen">📷 QR-Code scannen</button>
       <button class="small" id="cloudBtn">☁ Cloud</button>
       <button class="small" id="lockBtn" title="App sofort sperren">🔒 Sperren</button>

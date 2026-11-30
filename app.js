@@ -140,6 +140,7 @@ function dateiEintraege(o, out = []) {
   if (Array.isArray(o)) o.forEach(x => dateiEintraege(x, out));
   else if (o && typeof o === 'object') for (const [k, v] of Object.entries(o)) {
     if ((k === 'fotos' || k === 'dokumente') && Array.isArray(v)) out.push(...v);
+    else if (k === 'unterschrift' && v && typeof v === 'object' && v.id) out.push(v);   // Unterschriftsbild eines Nutzers
     else dateiEintraege(v, out);
   }
   return out;
@@ -277,7 +278,8 @@ function sperren() {
   render();
 }
 function fehlStand() { return lesenJson(FKEY) || { n: 0, bis: 0 }; }
-async function entsperren(passwort) {
+// App-Passwort prüfen (liefert den Datenschlüssel); nach Fehlversuchen wächst die Wartezeit
+async function passwortPruefen(passwort) {
   const f = fehlStand();
   if (Date.now() < f.bis) throw new Error(`Zu viele Fehlversuche. Bitte ${Math.ceil((f.bis - Date.now()) / 1000)} Sekunden warten.`);
   let key;
@@ -289,7 +291,10 @@ async function entsperren(passwort) {
     throw new Error('Falsches Passwort.');
   }
   localStorage.removeItem(FKEY);
-  dek = key;
+  return key;
+}
+async function entsperren(passwort) {
+  dek = await passwortPruefen(passwort);
   await lokaleDatenLaden();
   letzteAktivitaet = Date.now();
   render(); sync();
@@ -330,6 +335,12 @@ function render() {
   if (gesperrt) {
     crumbs.innerHTML = ''; document.getElementById('bottom').innerHTML = '';
     return viewSperre();
+  }
+  nutzerKnopf();
+  // Erst arbeiten, wenn auf diesem Gerät ein Nutzer gewählt ist (die Adresse bleibt erhalten, z. B. nach einem QR-Scan)
+  if (!aktuellerNutzer()) {
+    crumbs.innerHTML = ''; document.getElementById('bottom').innerHTML = '';
+    return viewNutzerWahl();
   }
   const p = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean);
   const kunde = p[0] === 'k' ? db.kunden.find(k => k.id === p[1]) : null;
@@ -483,31 +494,317 @@ function vergessenDialog() {
   dlg.showModal();
 }
 async function geraetZuruecksetzen() {
-  [KEY, KEY_ALT, SKEY, FKEY, DKEY].forEach(k => localStorage.removeItem(k));
+  [KEY, KEY_ALT, SKEY, FKEY, DKEY, NKEY, AKEY, PFKEY].forEach(k => localStorage.removeItem(k));
   await dateiOp('readwrite', s => s.clear());
   cloud = { clientId: cloud.clientId || STANDARD_CLIENT_ID, loeschen: [] }; cloudSave();
   schluessel = null; dek = null; db = null; einrichtungsSchritt = 'start';
 }
 
+/* ---------- Nutzer ----------
+ * Mehrere Prüfer teilen sich die Kundendaten (ein App-Passwort, ein Google-Konto). Jeder Nutzer hat Namen, PIN und
+ * Unterschrift; auf jedem Gerät wird ein Nutzer gewählt (nur auf dem Gerät gespeichert). Die PIN verhindert, dass jemand
+ * versehentlich oder beiläufig unter fremdem Namen arbeitet oder fremde Unterschriften einsetzt. Die Daten selbst
+ * schützt weiterhin das App-Passwort – wer es kennt, kann technisch alles lesen.
+ */
+const NKEY = 'dguv-v3-nutzer', AKEY = 'dguv-v3-kundenansicht', PFKEY = 'dguv-v3-pin-fehlversuche';
+const PIN_RUNDEN = 150000;
+const nutzerListe = () => db?.nutzer || [];
+function aktuellerNutzer() {
+  if (!db) return null;
+  const id = localStorage.getItem(NKEY);
+  return id ? nutzerListe().find(n => n.id === id) || null : null;
+}
+const nutzerName = id => nutzerListe().find(n => n.id === id)?.name || '';
+const nutzerOptionen = gewaehlt => nutzerListe().map(n =>
+  `<option value="${esc(n.id)}" ${n.id === gewaehlt ? 'selected' : ''}>${esc(n.name)}</option>`).join('');
+const kundenAnsicht = () => localStorage.getItem(AKEY) === 'alle' ? 'alle' : 'meine';
+// „Meine Kunden“: mir zugeordnet oder niemandem (auch wenn der zuständige Nutzer entfernt wurde)
+function sichtbareKunden() {
+  if (kundenAnsicht() === 'alle') return db.kunden;
+  const ich = aktuellerNutzer()?.id, ids = new Set(nutzerListe().map(n => n.id));
+  return db.kunden.filter(k => k.zustaendig === ich || !ids.has(k.zustaendig));
+}
+function nutzerKnopf() {
+  const b = document.getElementById('nutzerBtn'), n = entsperrt() ? aktuellerNutzer() : null;
+  b.hidden = !n; b.textContent = '👤 ' + (n ? n.name : '');
+}
+
+async function pinHash(pin, saltB64, runden = PIN_RUNDEN) {
+  const salt = saltB64 ? vonB64(saltB64) : crypto.getRandomValues(new Uint8Array(16));
+  const basis = await crypto.subtle.importKey('raw', te.encode(pin), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations: runden, hash: 'SHA-256' }, basis, 256);
+  return { salt: zuB64(salt), hash: zuB64(bits), iter: runden };
+}
+// Nach drei falschen PINs wächst die Wartezeit (je Nutzer, auf diesem Gerät)
+async function pinPruefen(n, pin) {
+  const alle = lesenJson(PFKEY) || {}, f = alle[n.id] || { n: 0, bis: 0 };
+  if (Date.now() < f.bis) throw meldung(`Zu viele Fehlversuche. Bitte ${Math.ceil((f.bis - Date.now()) / 1000)} Sekunden warten.`);
+  const ok = !!n.pin && (await pinHash(pin, n.pin.salt, n.pin.iter)).hash === n.pin.hash;
+  if (ok) delete alle[n.id];
+  else { f.n++; if (f.n >= 3) f.bis = Date.now() + Math.min(300, 5 * 2 ** (f.n - 3)) * 1000; alle[n.id] = f; }
+  localStorage.setItem(PFKEY, JSON.stringify(alle));
+  return ok;
+}
+// Liefert 'ok', 'abbrechen' sowie – falls angeboten – 'ohne' oder 'vergessen'
+function pinDialog(n, text, opt = {}) {
+  return new Promise(res => {
+    dlg.innerHTML = `<form method="dialog"><h2>PIN von ${esc(n.name)}</h2><p class="sub">${esc(text)}</p>
+      <label>PIN<input type="password" name="pin" inputmode="numeric" autocomplete="off" maxlength="8" required autofocus></label>
+      <div class="fehlertext" data-fehler></div>
+      ${opt.vergessen ? '<p><button type="button" class="link" data-vergessen>PIN vergessen?</button></p>' : ''}
+      <div class="dlg-actions">${opt.ohne ? `<button type="button" data-ohne>${esc(opt.ohne)}</button>` : ''}
+        <button type="button" data-close>Abbrechen</button><button class="primary" type="submit">Weiter</button></div></form>`;
+    const form = dlg.querySelector('form'), fehler = form.querySelector('[data-fehler]');
+    const fertig = w => { dlg.oncancel = null; dlg.close(); res(w); };
+    dlg.oncancel = () => { dlg.oncancel = null; res('abbrechen'); };
+    form.querySelector('[data-close]').onclick = () => fertig('abbrechen');
+    form.querySelector('[data-ohne]')?.addEventListener('click', () => fertig('ohne'));
+    form.querySelector('[data-vergessen]')?.addEventListener('click', () => fertig('vergessen'));
+    form.onsubmit = async e => {
+      e.preventDefault();
+      const knopf = form.querySelector('[type=submit]');
+      knopf.disabled = true;
+      try { if (await pinPruefen(n, form.pin.value)) return fertig('ok'); fehler.textContent = 'Falsche PIN.'; }
+      catch (err) { fehler.textContent = err.nachricht || 'Die PIN konnte nicht geprüft werden.'; }
+      knopf.disabled = false; form.pin.value = ''; form.pin.focus();
+    };
+    dlg.classList.remove('breit');
+    dlg.showModal();
+  });
+}
+// Für Eingriffe in fremde Nutzer (PIN vergessen, Nutzer entfernen) das App-Passwort verlangen
+async function appPasswortBestaetigen(text) {
+  let pw;
+  try { pw = await passwortAbfragen('App-Passwort', text); } catch (e) { return false; }
+  try { await passwortPruefen(pw); return true; }
+  catch (e) { alert(e.message); return false; }
+}
+
+function viewNutzerWahl() {
+  const liste = nutzerListe();
+  if (!liste.length) {
+    app.innerHTML = `<div class="sperre"><div class="schloss">👤</div><h1>Ersten Nutzer anlegen</h1>
+      <p class="sub">Die App kann von mehreren Prüfern genutzt werden. Jeder bekommt einen eigenen Nutzer mit PIN und Unterschrift –
+        die Unterschrift wird in die Word-Prüfprotokolle eingesetzt.</p>
+      ${db.kunden.length ? `<p class="sub">Die vorhandenen ${db.kunden.length} Kunden werden diesem ersten Nutzer zugeordnet.
+        Kollegen sehen sie trotzdem unter „Alle Kunden“.</p>`
+      : cloud.clientId ? `<p class="sub">Nutzen Kollegen die App schon? Dann warte, bis der Abgleich mit Google Drive fertig ist –
+        die vorhandenen Nutzer erscheinen dann hier.</p>` : ''}
+      <button class="primary voll" data-act="nutzer-neu">Nutzer anlegen</button></div>`;
+    return;
+  }
+  app.innerHTML = `<div class="sperre"><div class="schloss">👤</div><h1>Wer arbeitet an diesem Gerät?</h1>
+    <p class="sub">Wähle deinen Nutzer und bestätige mit deiner PIN. Die Auswahl bleibt auf diesem Gerät gespeichert.</p>
+    <div class="nutzerliste">${liste.map(n => `<button data-act="nutzer-waehlen" data-id="${esc(n.id)}">👤 ${esc(n.name)}</button>`).join('')}</div>
+    <p><button class="link" data-act="nutzer-neu">Neuen Nutzer anlegen</button></p></div>`;
+}
+async function nutzerWaehlen(n) {
+  const w = await pinDialog(n, 'Bitte gib deine PIN ein.', { vergessen: true });
+  if (!entsperrt()) return;
+  if (w === 'ok') { localStorage.setItem(NKEY, n.id); render(); }
+  else if (w === 'vergessen' && await appPasswortBestaetigen(`Neue PIN für ${n.name} festlegen: Bitte zur Bestätigung das App-Passwort eingeben.`))
+    nutzerForm(n, { pinPflicht: true, waehlen: true });
+}
+// Profil bearbeiten: mit der PIN dieses Nutzers oder – falls vergessen – mit dem App-Passwort
+async function nutzerBearbeiten(n) {
+  const w = await pinDialog(n, `Zum Bearbeiten bitte die PIN von ${n.name} eingeben.`, { vergessen: true });
+  if (!entsperrt()) return;
+  if (w === 'ok') nutzerForm(n);
+  else if (w === 'vergessen' && await appPasswortBestaetigen(`Neue PIN für ${n.name} festlegen: Bitte zur Bestätigung das App-Passwort eingeben.`))
+    nutzerForm(n, { pinPflicht: true });
+}
+
+function nutzerForm(n, opt = {}) {
+  const pinPflicht = !n || opt.pinPflicht;
+  formular(n ? `Nutzer: ${n.name}` : 'Neuer Nutzer',
+    feld('Name (so erscheint er im Protokoll)', 'name', n?.name, 'required maxlength="40" autocomplete="off"' + (n ? '' : ' autofocus')) +
+    `<div class="two">
+      <label>${pinPflicht ? 'PIN (4–8 Ziffern)' : 'Neue PIN (leer = unverändert)'}<input type="password" name="pin" inputmode="numeric" autocomplete="new-password" maxlength="8" ${pinPflicht ? 'required' : ''}></label>
+      <label>PIN wiederholen<input type="password" name="pin2" inputmode="numeric" autocomplete="new-password" maxlength="8" ${pinPflicht ? 'required' : ''}></label></div>` +
+    `<div class="two">${feld('Messgerät', 'messgeraet', n?.messgeraet, 'maxlength="40"')}${feld('Seriennummer', 'seriennummer', n?.seriennummer, 'maxlength="40"')}</div>` +
+    `<label>Unterschrift – mit Finger oder Stift ins Feld schreiben<canvas class="unterschriftfeld" aria-label="Unterschriftsfeld"></canvas></label>
+     <div class="actions" style="justify-content:flex-start;margin:-4px 0 12px">
+       <button type="button" class="small" data-leeren>Feld leeren</button>
+       <button type="button" class="small" data-bild>Foto/Scan der Unterschrift …</button>
+       <input type="file" accept="image/*" hidden data-bilddatei></div>`,
+    async d => {
+      const name = d.name.trim();
+      if (!name) throw meldung('Bitte einen Namen eingeben.');
+      if (nutzerListe().some(x => x.id !== n?.id && x.name.trim().toLowerCase() === name.toLowerCase())) throw meldung('Einen Nutzer mit diesem Namen gibt es schon.');
+      if (d.pin || pinPflicht) {
+        if (!/^\d{4,8}$/.test(d.pin)) throw meldung('Die PIN muss aus 4 bis 8 Ziffern bestehen.');
+        if (d.pin !== d.pin2) throw meldung('Die beiden PINs stimmen nicht überein.');
+      }
+      const pin = d.pin ? await pinHash(d.pin) : null;
+      let bild = null;
+      if (pad.geaendert) {
+        const blob = await pad.export();
+        if (blob) { bild = { id: uid(), typ: 'image/png', name: 'unterschrift.png' }; await dateiPut(bild.id, blob); }
+      }
+      // ab hier ohne Warten: alle Änderungen auf einmal übernehmen
+      const ziel = n ? nutzerListe().find(x => x.id === n.id) : { id: uid() };
+      if (!ziel) throw meldung('Dieser Nutzer wurde inzwischen auf einem anderen Gerät entfernt.');
+      const alt = pad.geaendert && ziel.unterschrift ? [ziel.unterschrift] : [];
+      Object.assign(ziel, { name, messgeraet: d.messgeraet.trim(), seriennummer: d.seriennummer.trim() });
+      if (pin) ziel.pin = pin;
+      if (pad.geaendert) { if (bild) ziel.unterschrift = bild; else delete ziel.unterschrift; }
+      if (!n) {
+        if (!nutzerListe().length) db.kunden.forEach(k => { if (!k.zustaendig) k.zustaendig = ziel.id; });   // erster Nutzer übernimmt den Bestand
+        (db.nutzer ||= []).push(ziel);
+      }
+      if (!aktuellerNutzer() || opt.waehlen) localStorage.setItem(NKEY, ziel.id);
+      if (alt.length) dateienEntfernen(alt);
+    });
+  const pad = unterschriftPad(dlg.querySelector('canvas'));
+  if (n?.unterschrift) dateiHolen(n.unterschrift.id).then(b => b && pad.vorlage(b)).catch(() => {});
+  const datei = dlg.querySelector('[data-bilddatei]');
+  dlg.querySelector('[data-leeren]').onclick = () => pad.leeren();
+  dlg.querySelector('[data-bild]').onclick = () => datei.click();
+  datei.onchange = async () => {
+    const f = datei.files[0]; datei.value = '';
+    if (f) try { await pad.bild(f, true); } catch (e) { alert('Das Bild konnte nicht gelesen werden.'); }
+  };
+}
+
+// Zeichenfeld für die Unterschrift; das Ergebnis ist ein PNG mit durchsichtigem Hintergrund, knapp zugeschnitten
+function unterschriftPad(canvas) {
+  const B = 900, H = 300, FARBE = '#10204a';
+  canvas.width = B; canvas.height = H;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const pad = { geaendert: false, leer: true };
+  let zug = null;
+  const punkt = e => { const r = canvas.getBoundingClientRect(); return [(e.clientX - r.left) * B / r.width, (e.clientY - r.top) * H / r.height]; };
+  canvas.onpointerdown = e => {
+    e.preventDefault(); canvas.setPointerCapture?.(e.pointerId);
+    zug = punkt(e); pad.geaendert = true; pad.leer = false;
+    ctx.fillStyle = FARBE; ctx.beginPath(); ctx.arc(zug[0], zug[1], 3, 0, 2 * Math.PI); ctx.fill();
+  };
+  canvas.onpointermove = e => {
+    if (!zug) return;
+    ctx.strokeStyle = FARBE; ctx.lineWidth = 6; ctx.lineCap = ctx.lineJoin = 'round';
+    for (const ev of e.getCoalescedEvents?.() || [e]) {
+      const p = punkt(ev);
+      ctx.beginPath(); ctx.moveTo(zug[0], zug[1]); ctx.lineTo(p[0], p[1]); ctx.stroke(); zug = p;
+    }
+  };
+  canvas.onpointerup = canvas.onpointercancel = () => { zug = null; };
+  pad.leeren = () => { ctx.clearRect(0, 0, B, H); pad.geaendert = true; pad.leer = true; };
+  const zeichnen = async blob => {
+    const bmp = await createImageBitmap(blob);
+    const f = Math.min((B - 20) / bmp.width, (H - 20) / bmp.height), w = bmp.width * f, h = bmp.height * f;
+    ctx.clearRect(0, 0, B, H);
+    ctx.drawImage(bmp, (B - w) / 2, (H - h) / 2, w, h);
+    bmp.close?.();
+  };
+  // Gespeicherte Unterschrift anzeigen (gilt nicht als Änderung)
+  pad.vorlage = async blob => { if (pad.geaendert) return; await zeichnen(blob); pad.leer = false; };
+  // Foto oder Scan: hellen Papierhintergrund durchsichtig machen, Schrift behalten
+  pad.bild = async (blob, freistellen) => {
+    await zeichnen(blob);
+    if (freistellen) {
+      const img = ctx.getImageData(0, 0, B, H), d = img.data, hell = [];
+      for (let i = 0; i < d.length; i += 4) if (d[i + 3]) hell.push(0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]);
+      hell.sort((a, b) => a - b);
+      const papier = hell[Math.floor(hell.length * 0.9)] || 255, grenze = papier * 0.72;
+      for (let i = 0; i < d.length; i += 4) {
+        const l = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+        d[i + 3] = l >= grenze ? 0 : Math.min(d[i + 3], Math.round(255 * Math.min(1, (grenze - l) / (grenze * 0.35))));
+      }
+      ctx.putImageData(img, 0, 0);
+    }
+    pad.geaendert = true; pad.leer = false;
+  };
+  pad.export = async () => {
+    if (pad.leer) return null;
+    const d = ctx.getImageData(0, 0, B, H).data;
+    let x0 = B, y0 = H, x1 = -1, y1 = -1;
+    for (let y = 0; y < H; y++) for (let x = 0; x < B; x++) if (d[(y * B + x) * 4 + 3] > 24) {
+      if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+    }
+    if (x1 < 0) return null;
+    const r = 6; x0 = Math.max(0, x0 - r); y0 = Math.max(0, y0 - r); x1 = Math.min(B - 1, x1 + r); y1 = Math.min(H - 1, y1 + r);
+    const c = document.createElement('canvas');
+    c.width = x1 - x0 + 1; c.height = y1 - y0 + 1;
+    c.getContext('2d').drawImage(canvas, x0, y0, c.width, c.height, 0, 0, c.width, c.height);
+    return new Promise(res => c.toBlob(res, 'image/png'));
+  };
+  return pad;
+}
+
+function nutzerMenue() {
+  const ich = aktuellerNutzer();
+  if (!ich || !entsperrt()) return;
+  auswahlDialog(`Angemeldet: ${ich.name}`, 'Auf diesem Gerät arbeitest du als dieser Nutzer. Neue Prüfprotokolle bekommen deinen Namen und deine Unterschrift.', [
+    { wert: 'profil', label: 'Mein Profil & Unterschrift', klasse: 'primary' },
+    { wert: 'wechseln', label: 'Nutzer wechseln' },
+    { wert: 'verwalten', label: 'Alle Nutzer' },
+    { wert: 'abbrechen', label: 'Schließen' }]).then(w => {
+    if (!entsperrt()) return;
+    if (w === 'profil') nutzerBearbeiten(ich);
+    else if (w === 'wechseln') { localStorage.removeItem(NKEY); render(); }
+    else if (w === 'verwalten') nutzerVerwalten();
+  });
+}
+function nutzerVerwalten() {
+  const ich = aktuellerNutzer();
+  dlg.innerHTML = `<h2>Nutzer</h2>
+    <p class="sub">Alle Nutzer sehen alle Kunden. Ein Profil ändern kann nur, wer die PIN dieses Nutzers kennt – oder mit dem App-Passwort eine neue PIN festlegt.</p>
+    <div class="list">${nutzerListe().map(n => `<div class="row"><div class="main">
+        <div class="title">${esc(n.name)}${n === ich ? ' (du)' : ''}</div>
+        <div class="sub">${db.kunden.filter(k => k.zustaendig === n.id).length} Kunden · ${n.unterschrift ? 'Unterschrift hinterlegt' : 'keine Unterschrift'}</div></div>
+      <div class="actions"><button class="small" data-bearb="${esc(n.id)}">Bearbeiten</button>
+        <button class="small danger" data-entf="${esc(n.id)}">Entfernen</button></div></div>`).join('')}</div>
+    <div class="dlg-actions"><button data-close>Schließen</button><button class="primary" data-neu>+ Nutzer</button></div>`;
+  const finde = id => nutzerListe().find(n => n.id === id);
+  dlg.querySelector('[data-close]').onclick = () => dlg.close();
+  dlg.querySelector('[data-neu]').onclick = () => nutzerForm();
+  dlg.querySelectorAll('[data-bearb]').forEach(b => b.onclick = () => nutzerBearbeiten(finde(b.dataset.bearb)));
+  dlg.querySelectorAll('[data-entf]').forEach(b => b.onclick = async () => {
+    const n = finde(b.dataset.entf);
+    dlg.close();
+    if (!n || !confirm(`Nutzer „${n.name}“ entfernen?\n\nSeine Kunden bleiben erhalten und sind danach niemandem zugeordnet. ` +
+      'Bereits erstellte Protokolle behalten seinen Namen.')) return;
+    if (!await appPasswortBestaetigen(`Nutzer „${n.name}“ entfernen: Bitte zur Bestätigung das App-Passwort eingeben.`) || !entsperrt()) return;
+    const m = nutzerListe().find(x => x.id === n.id);
+    if (!m) return;
+    db.nutzer = nutzerListe().filter(x => x !== m);
+    db.kunden.forEach(k => { if (k.zustaendig === m.id) k.zustaendig = ''; });
+    if (localStorage.getItem(NKEY) === m.id) localStorage.removeItem(NKEY);
+    speichern(); render();
+    if (m.unterschrift) dateienEntfernen([m.unterschrift]);
+  });
+  dlg.classList.add('breit');
+  dlg.showModal();
+}
+
 /* ---------- Ansichten ---------- */
 function viewKunden() {
+  const alle = kundenAnsicht() === 'alle', liste = sichtbareKunden(), ich = aktuellerNutzer();
+  const leer = !db.kunden.length ? 'Noch kein Kunde angelegt.<br>Lege mit „+ Kunde“ den ersten an.'
+    : 'Dir sind noch keine Kunden zugeordnet.<br>Unter „Alle Kunden“ siehst du die Kunden deiner Kollegen.';
   app.innerHTML = `
-    <div class="head"><h1>Kunden</h1><button class="primary" data-act="kunde-neu">+ Kunde</button></div>
-    <div class="list">${db.kunden.length ? db.kunden.map(k => `
+    <div class="head"><h1>Kunden</h1><button class="primary" data-act="kunde-neu">+ Kunde</button>
+      <div class="umschalter"><span role="group" aria-label="Kunden anzeigen">
+        <button class="${alle ? '' : 'aktiv'}" data-act="ansicht" data-id="meine" aria-pressed="${!alle}">Meine Kunden</button>
+        <button class="${alle ? 'aktiv' : ''}" data-act="ansicht" data-id="alle" aria-pressed="${alle}">Alle Kunden</button>
+      </span></div></div>
+    <div class="list">${liste.length ? liste.map(k => `
       <div class="row">
         <a class="main" href="#/k/${k.id}">
           <div class="title">${esc(k.name)}</div>
-          <div class="sub">${esc(k.ort || '')}${k.ort ? ' · ' : ''}${k.gebaeude.length} Gebäudeteil${k.gebaeude.length === 1 ? '' : 'e'}</div>
+          <div class="sub">${esc(k.ort || '')}${k.ort ? ' · ' : ''}${k.gebaeude.length} Gebäudeteil${k.gebaeude.length === 1 ? '' : 'e'}${
+            k.zustaendig !== ich.id ? ' · Zuständig: ' + esc(nutzerName(k.zustaendig) || 'niemand') : ''}</div>
           ${badges(alleItems(k))}
         </a>
         <div class="actions">
           <button class="small" data-act="kunde-edit" data-id="${k.id}">Bearbeiten</button>
           <button class="small danger" data-act="kunde-del" data-id="${k.id}">Löschen</button>
         </div>
-      </div>`).join('') : '<div class="empty">Noch kein Kunde angelegt.<br>Lege mit „+ Kunde“ den ersten an.</div>'}
+      </div>`).join('') : `<div class="empty">${leer}</div>`}
     </div>
     <div class="foot">
-      <button class="small" data-act="vorlagen">Prüfprotokolle: Vorlagen &amp; Prüfer</button>
+      <button class="small" data-act="nutzer-verwalten">Nutzer verwalten</button>
+      <button class="small" data-act="vorlagen">Prüfprotokolle: Vorlagen &amp; Messgerät</button>
       <button class="small" data-act="kunde-import">Kunde aus Importdatei hinzufügen</button>
       <button class="small" data-act="export">Datensicherung exportieren</button>
       <button class="small" data-act="import">Sicherung importieren</button>
@@ -577,11 +874,12 @@ function itemRow(k, g, it, mitPfad) {
 
 // Alle Bauteile einer Kategorie – für einen Kunden oder über alle Kunden
 function viewListe(kunde, kt) {
-  const rows = (kunde ? [kunde] : db.kunden).flatMap(k => k.gebaeude.flatMap(g =>
+  const rows = (kunde ? [kunde] : sichtbareKunden()).flatMap(k => k.gebaeude.flatMap(g =>
     g.items.filter(i => i.typ === kt.id).map(it => itemRow(k, g, it, true))));
+  const wessen = kundenAnsicht() === 'alle' ? 'Alle Kunden' : 'Meine Kunden';
   app.innerHTML = `
     <div class="head"><h1>${kt.icon} Alle ${kt.name}</h1>
-      <p>${kunde ? esc(kunde.name) + ' · alle Gebäudeteile' : 'Alle Kunden und Gebäudeteile'} · ${rows.length} Einträge</p></div>
+      <p>${kunde ? esc(kunde.name) + ' · alle Gebäudeteile' : wessen + ' und Gebäudeteile'} · ${rows.length} Einträge</p></div>
     <div class="list">${rows.length ? rows.join('') : `<div class="empty">Keine ${kt.name} vorhanden.</div>`}</div>`;
 }
 
@@ -696,7 +994,8 @@ const meldung = text => Object.assign(new Error(text), { nachricht: text });
 
 function kundeForm(k) {
   formular(k ? 'Kunde bearbeiten' : 'Neuer Kunde',
-    feld('Name', 'name', k?.name, 'required autofocus') + feld('Ort / Adresse', 'ort', k?.ort),
+    feld('Name', 'name', k?.name, 'required autofocus') + feld('Ort / Adresse', 'ort', k?.ort) +
+    `<label>Zuständig<select name="zustaendig"><option value="">– niemand –</option>${nutzerOptionen(k ? k.zustaendig : aktuellerNutzer()?.id)}</select></label>`,
     d => { if (k) Object.assign(k, d); else db.kunden.push({ id: uid(), gebaeude: [], ...d }); });
 }
 function gebForm(kunde, g) {
@@ -878,6 +1177,11 @@ app.addEventListener('input', e => {
 });
 app.addEventListener('change', e => {
   const d = e.target.dataset;
+  if (e.target.matches('[data-pruefer]')) {
+    const prot = aktuellesProtokoll(), n = nutzerListe().find(x => x.id === e.target.value);
+    if (prot && n && entsperrt()) { prot.prueferId = n.id; prot.pruefer = n.name; clearTimeout(eingabeTimer); eingabeTimer = null; speichern(); }
+    return;
+  }
   if (!(d.pk || d.z || d.pt)) return;
   if (d.pt && d.k === 's') e.target.closest('.messzeile')?.classList.toggle('mangel', e.target.value === 'mangel');
   eingabenSichern();
@@ -893,12 +1197,13 @@ function aktuellesProtokoll() {
 }
 
 function protokollAnlegen(k, g, kt, it, artId) {
-  const e = einstellungen(), art = protArt(artId);
+  const e = einstellungen(), art = protArt(artId), ich = aktuellerNutzer();
+  const pruefer = ich?.name || e.pruefer || '', prueferId = ich?.id || '';
   let p;
   if (art.formular) {
     p = { id: uid(), art: art.id, datum: heute(), kunde: k.name, anlage: it.name,
       inventar: '', hersteller: '', standort: [g.name, it.standort].filter(Boolean).join(' · '), fabriknr: '', baujahr: '',
-      pruefer: e.pruefer || '', naechste: plusMonate(heute(), it.intervall),
+      pruefer, prueferId, naechste: plusMonate(heute(), it.intervall),
       punkte: art.punkte.map(() => ({ s: '', t: '' })), erstellt: Date.now() };
     // Angaben zur Maschine aus dem letzten Protokoll übernehmen – die ändern sich ja nicht
     const vorher = [...(it.protokolle || [])].filter(x => x.art === art.id).sort((a, b) => (b.datum || '').localeCompare(a.datum || ''))[0];
@@ -907,16 +1212,23 @@ function protokollAnlegen(k, g, kt, it, artId) {
     const erste = { id: uid() };
     if (art.spalten[0].mitnehmen) erste[art.spalten[0].k] = it.name;
     p = { id: uid(), art: art.id, datum: heute(), firma1: k.name, firma2: k.ort || '',
-      firma3: `${g.name} ${it.name}`.trim(), pruefer: e.pruefer || '', messgeraet: e.messgeraet || '',
-      seriennummer: e.seriennummer || '', zeilen: [erste], erstellt: Date.now() };
+      firma3: `${g.name} ${it.name}`.trim(), pruefer, prueferId, messgeraet: ich?.messgeraet || e.messgeraet || '',
+      seriennummer: ich?.messgeraet ? ich.seriennummer || '' : e.seriennummer || '', zeilen: [erste], erstellt: Date.now() };
   }
   (it.protokolle ||= []).push(p);
   speichern();
   location.hash = `#/k/${k.id}/g/${g.id}/${kt.id}/${it.id}/p/${p.id}`;
 }
 
+// Prüfer eines Protokolls: einer der Nutzer (ältere Protokolle behalten ihren eingetippten Namen, bis jemand gewählt wird)
+function prueferAuswahl(p, label) {
+  const bekannt = nutzerListe().some(n => n.id === p.prueferId);
+  return `<label>${esc(label)}<select data-pruefer>
+    ${bekannt ? '' : `<option value="" selected>${esc(p.pruefer || '– bitte wählen –')}</option>`}${nutzerOptionen(p.prueferId)}
+  </select></label>`;
+}
 function viewFormular(k, g, it, p, art) {
-  const feldHtml = f => `<label>${esc(f.l)}<input data-pk="${f.k}" value="${esc(p[f.k])}"
+  const feldHtml = f => f.k === 'pruefer' ? prueferAuswahl(p, f.l) : `<label>${esc(f.l)}<input data-pk="${f.k}" value="${esc(p[f.k])}"
     ${f.datum ? 'type="date"' : `maxlength="45" autocomplete="off" ${f.zahl ? 'inputmode="numeric"' : ''}`}></label>`;
   app.innerHTML = `
     <div class="head"><h1>📝 ${esc(art.name)}</h1>
@@ -970,7 +1282,7 @@ function viewProtokoll(k, g, kt, it, p) {
       ${kopf('Firma (Zeile 2)', 'firma2', 'maxlength="45"')}
       ${kopf('Anlage (Zeile 3)', 'firma3', 'maxlength="45"')}
       ${kopf('Datum', 'datum', 'type="date"')}
-      ${kopf('Prüfer', 'pruefer', 'maxlength="40"')}
+      ${prueferAuswahl(p, 'Prüfer')}
       ${kopf('Messgerät', 'messgeraet', 'maxlength="40"')}
       ${kopf('Seriennummer', 'seriennummer', 'maxlength="40"')}
     </div>
@@ -1094,7 +1406,7 @@ function formularXml(xml, art, p) {
   return xml.replace(/\{\{([A-Z0-9]+)\}\}/g, (_, key) => xmlEsc(w[key] ?? ''));
 }
 function formularWerte(art, p) {
-  const w = {};
+  const w = { UNTERSCHRIFT: '{{UNTERSCHRIFT}}' };   // wird danach durch das Bild ersetzt
   for (const f of art.felder) w[f.ph] = f.datum ? (p[f.k] ? datum(p[f.k]) : '') : p[f.k];
   art.punkte.forEach((_, i) => {
     const pt = p.punkte?.[i] || {}, n = i + 1;
@@ -1119,6 +1431,7 @@ function dokumentXml(xml, art, p) {
     FIRMA1: linie(p.firma1, 8, 30), FIRMA2: linie(p.firma2, 8, 30), FIRMA3: linie(p.firma3, 7, 30),
     DATUM: linie(p.datum ? datum(p.datum) : '', 2, 15), PRUEFER: linie(p.pruefer, 1, 18),
     MESSGERAET: linie(p.messgeraet, 1, 22), SERIENNUMMER: linie(p.seriennummer, 1, 20),
+    UNTERSCHRIFT: '{{UNTERSCHRIFT}}',   // wird danach durch das Bild ersetzt
   };
   let out = '';
   for (let s = 0; s < seiten; s++) {
@@ -1143,10 +1456,65 @@ function dokumentXml(xml, art, p) {
   }
   return xml.slice(0, a) + out + xml.slice(e);
 }
+/* --- Unterschrift des Prüfers als Bild an der Stelle {{UNTERSCHRIFT}} --- */
+// Mit der Unterschrift eines anderen Nutzers nur, wenn dieser seine PIN eingibt
+async function unterschriftFuer(p) {
+  const n = nutzerListe().find(x => x.id === p.prueferId);
+  if (!n?.unterschrift) return null;
+  if (n.id !== aktuellerNutzer()?.id) {
+    const w = await pinDialog(n, `Das Protokoll wird mit der Unterschrift von ${n.name} erstellt. Dazu muss ${n.name} die PIN eingeben.`, { ohne: 'Ohne Unterschrift' });
+    if (w === 'ohne') return null;
+    if (w !== 'ok') throw Object.assign(meldung('Abgebrochen.'), { abbruch: true });
+  }
+  const blob = await dateiHolen(n.unterschrift.id);
+  if (!blob) throw meldung(`Die Unterschrift von ${n.name} ist auf diesem Gerät nicht vorhanden. Melde dich bei Google Drive an, damit sie geladen wird.`);
+  return blob;
+}
+const UNTERSCHRIFT_RUN = /<w:r>(?:<w:rPr>(?:(?!<\/w:rPr>).)*<\/w:rPr>)?<w:t(?: [^>]*)?>\{\{UNTERSCHRIFT\}\}<\/w:t><\/w:r>/g;
+const UNTERSCHRIFT_REL = 'rIdAppUnterschrift', UNTERSCHRIFT_DATEI = 'word/media/app_unterschrift.png';
+// Frei schwebendes Bild, links an der Textstelle, Unterkante knapp unter der Grundlinie – verschiebt keinen Text
+const unterschriftDrawing = (nr, cx, cy) => `<w:r><w:drawing><wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" ` +
+  `relativeHeight="${251700000 + nr}" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/>` +
+  `<wp:positionH relativeFrom="character"><wp:posOffset>36000</wp:posOffset></wp:positionH>` +
+  `<wp:positionV relativeFrom="line"><wp:posOffset>${170000 - cy}</wp:posOffset></wp:positionV>` +
+  `<wp:extent cx="${cx}" cy="${cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/>` +
+  `<wp:docPr id="${50000 + nr}" name="Unterschrift ${nr}"/><wp:cNvGraphicFramePr>` +
+  `<a:graphicFrameLocks xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" noChangeAspect="1"/></wp:cNvGraphicFramePr>` +
+  `<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">` +
+  `<pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="${50000 + nr}" name="Unterschrift ${nr}"/><pic:cNvPicPr/></pic:nvPicPr>` +
+  `<pic:blipFill><a:blip r:embed="${UNTERSCHRIFT_REL}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>` +
+  `<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>` +
+  `</pic:pic></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>`;
+async function unterschriftEinsetzen(eintraege, xml, blob) {
+  if (!blob) return xml.replace(UNTERSCHRIFT_RUN, '');
+  const bmp = await createImageBitmap(blob);
+  const EMU = 360000, f = Math.min(4.5 * EMU / bmp.width, 1 * EMU / bmp.height);   // höchstens 4,5 × 1 cm
+  const cx = Math.round(bmp.width * f), cy = Math.round(bmp.height * f);
+  bmp.close?.();
+  let nr = 0;
+  xml = xml.replace(UNTERSCHRIFT_RUN, () => unterschriftDrawing(++nr, cx, cy));
+  if (!nr) return xml;
+  const eintrag = async (name, bytes) => {
+    let z = eintraege.find(x => x.name === name);
+    if (!z) eintraege.push(z = { name });
+    await zipSetzen(z, bytes);
+  };
+  const lesen = async name => { const z = eintraege.find(x => x.name === name); return z ? td.decode(await zipEntpacken(z)) : null; };
+  await eintrag(UNTERSCHRIFT_DATEI, new Uint8Array(await blob.arrayBuffer()));
+  const rels = await lesen('word/_rels/document.xml.rels');
+  if (!rels) throw meldung('Die Vorlage hat einen unbekannten Aufbau.');
+  if (!rels.includes(`Id="${UNTERSCHRIFT_REL}"`)) await eintrag('word/_rels/document.xml.rels', te.encode(rels.replace('</Relationships>',
+    `<Relationship Id="${UNTERSCHRIFT_REL}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/app_unterschrift.png"/></Relationships>`)));
+  const typen = await lesen('[Content_Types].xml');
+  if (typen && !/<Default Extension="png"/i.test(typen))
+    await eintrag('[Content_Types].xml', te.encode(typen.replace(/(<Types[^>]*>)/, '$1<Default Extension="png" ContentType="image/png"/>')));
+  return xml;
+}
+
 async function protokollDocx(p) {
   const art = protArt(p.art);
   const v = vorlagenListe().find(x => x.art === art.id);
-  if (!v) throw meldung(`Für die ${art.name} ist noch keine Word-Vorlage hinterlegt. Auf der Startseite unter „Prüfprotokolle: Vorlagen & Prüfer“ kannst du sie auswählen.`);
+  if (!v) throw meldung(`Für die ${art.name} ist noch keine Word-Vorlage hinterlegt. Auf der Startseite unter „Prüfprotokolle: Vorlagen & Messgerät“ kannst du sie auswählen.`);
   const blob = await dateiHolen(v.id);
   if (!blob) throw meldung('Die Word-Vorlage ist auf diesem Gerät nicht vorhanden. Melde dich bei Google Drive an, damit sie geladen wird.');
   const eintraege = zipLesen(await blob.arrayBuffer());
@@ -1154,8 +1522,12 @@ async function protokollDocx(p) {
   if (!doc) throw meldung('Die Vorlage ist keine gültige Word-Datei.');
   const xml = td.decode(await zipEntpacken(doc));
   vorlagePruefen(xml, art);
-  await zipSetzen(doc, te.encode(dokumentXml(xml, art, p)));
-  return zipBauen(eintraege, DOCX_TYP);
+  const unterschrift = await unterschriftFuer(p);
+  let x = dokumentXml(xml, art, p);
+  const platz = x.includes('{{UNTERSCHRIFT}}');
+  x = await unterschriftEinsetzen(eintraege, x, unterschrift);
+  await zipSetzen(doc, te.encode(x));
+  return { blob: zipBauen(eintraege, DOCX_TYP), ohnePlatz: !!unterschrift && !platz };
 }
 const dateiname = s => s.replace(/[\\/:*?"<>|]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
 async function protokollWord(k, g, it, p, knopf) {
@@ -1163,7 +1535,7 @@ async function protokollWord(k, g, it, p, knopf) {
   eingabenSichern();
   if (knopf) { knopf.disabled = true; knopf.textContent = 'Wird erstellt …'; }
   try {
-    const blob = await protokollDocx(p);
+    const { blob, ohnePlatz } = await protokollDocx(p);
     const name = dateiname(`Prüfprotokoll ${art.kurz} ${k.name} ${g.name} ${it.name} ${datum(p.datum)}`) + '.docx';
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob); a.download = name; a.click();
@@ -1174,11 +1546,13 @@ async function protokollWord(k, g, it, p, knopf) {
     await dateiPut(id, blob);
     it.dokumente = it.dokumente.filter(d => d.protokoll !== p.id);
     it.dokumente.push({ id, art: 'bericht', name: `Prüfprotokoll ${art.kurz} vom ${datum(p.datum)}`, datei: name, typ: DOCX_TYP, datum: heute(), protokoll: p.id });
+    if (ohnePlatz) alert(`Die Word-Vorlage für die ${art.name} hat noch keinen Platz für die Unterschrift – das Protokoll wurde ohne Unterschrift erstellt.\n\n` +
+      'Bitte unter „Prüfprotokolle: Vorlagen & Messgerät“ die neue App-Vorlage hochladen.');
     if (p.datum && p.datum > (it.letztePruefung || '') &&
       confirm(`Die Word-Datei wurde erstellt und unter „Dokumente“ abgelegt.\n\nLetzte Prüfung von „${it.name}“ auf den ${datum(p.datum)} setzen?`)) it.letztePruefung = p.datum;
     speichern(); dateienEntfernen(alt);
   } catch (e) {
-    alert(e.nachricht || 'Die Word-Datei konnte nicht erstellt werden.');
+    if (!e.abbruch) alert(e.nachricht || 'Die Word-Datei konnte nicht erstellt werden.');
   } finally {
     if (knopf?.isConnected) { knopf.disabled = false; knopf.textContent = 'Word-Datei erstellen'; }
   }
@@ -1187,12 +1561,13 @@ async function protokollWord(k, g, it, p, knopf) {
 function vorlagenForm() {
   const e = einstellungen();
   const stand = art => { const v = vorlagenListe().find(x => x.art === art.id); return v ? `hinterlegt: ${esc(v.datei)} (${datum(v.datum)})` : 'noch keine Vorlage'; };
-  formular('Prüfprotokolle: Vorlagen & Prüfer',
+  formular('Prüfprotokolle: Vorlagen & Messgerät',
     PROTOKOLL_ARTEN.map(art => `<label>Word-Vorlage ${esc(art.name)} – <span class="sub">${stand(art)}</span>
       <input type="file" name="vorlage_${art.id}"></label>`).join('') +
     `<p class="sub">Nur nötig beim ersten Mal oder wenn sich das Formular ändert. Die Vorlagen werden verschlüsselt gespeichert
       und über Google Drive auf deine anderen Geräte übertragen.</p>` +
-    feld('Prüfer (Vorgabe für neue Protokolle)', 'pruefer', e.pruefer, 'maxlength="40"') +
+    `<p class="sub">Prüfer, Messgerät und Unterschrift kommen aus dem Profil des Nutzers (oben auf 👤 tippen).
+      Das Messgerät hier gilt nur für Nutzer, die in ihrem Profil keins eingetragen haben.</p>` +
     `<div class="two">${feld('Messgerät', 'messgeraet', e.messgeraet, 'maxlength="40"')}${feld('Seriennummer', 'seriennummer', e.seriennummer, 'maxlength="40"')}</div>`,
     async (d, form) => {
       for (const art of PROTOKOLL_ARTEN) {
@@ -1211,7 +1586,7 @@ function vorlagenForm() {
         db.protokollVorlagen.dokumente = [...liste.filter(x => x.art !== art.id), { id, art: art.id, name: f.name, datei: f.name, typ: DOCX_TYP, datum: heute() }];
         dateienEntfernen(alt);
       }
-      Object.assign(e, { pruefer: d.pruefer.trim(), messgeraet: d.messgeraet.trim(), seriennummer: d.seriennummer.trim() });
+      Object.assign(e, { messgeraet: d.messgeraet.trim(), seriennummer: d.seriennummer.trim() });
     });
 }
 
@@ -1267,6 +1642,10 @@ app.addEventListener('click', e => {
     }
   };
   switch (b.dataset.act) {
+    case 'nutzer-waehlen': { const n = nutzerListe().find(x => x.id === id); return n && nutzerWaehlen(n); }
+    case 'nutzer-neu': return nutzerForm();
+    case 'nutzer-verwalten': return nutzerVerwalten();
+    case 'ansicht': localStorage.setItem(AKEY, id === 'alle' ? 'alle' : 'meine'); return render();
     case 'kunde-neu': return kundeForm();
     case 'kunde-edit': return kundeForm(db.kunden.find(k => k.id === id));
     case 'kunde-del': return weg(db.kunden, k => `Kunde „${k.name}“ mit allen Gebäudeteilen und Einträgen löschen?`);
@@ -1402,6 +1781,7 @@ document.getElementById('kundenImportFile').addEventListener('change', async e =
     const d = JSON.parse(await f.text());
     if (d?.format !== KUNDEN_IMPORT_FORMAT || !Array.isArray(d.kunden) || !d.kunden.length) throw new Error();
     neu = d.kunden.map(importKunde);
+    neu.forEach(k => { k.zustaendig = aktuellerNutzer()?.id || ''; });
   } catch (err) { return alert('Die Datei ist keine gültige Importdatei für Kunden.'); }
   for (const k of neu) {
     const items = k.gebaeude.flatMap(g => g.items);
@@ -1434,6 +1814,7 @@ document.getElementById('kundenImportFile').addEventListener('change', async e =
 const PARKPLATZ = 'Nicht zugeordnet (alte Liste)';
 function kundeErsetzen(alt, neu) {
   neu.id = alt.id; neu.ort ||= alt.ort;
+  if (alt.zustaendig !== undefined) neu.zustaendig = alt.zustaendig;
   const ort = (it, g) => (it.standort || g.name || '').trim().toLowerCase();
   const name = it => it.name.trim().toLowerCase();
   const altListe = alt.gebaeude.flatMap(g => g.items.map(it => ({ it, ort: ort(it, g), frei: true })));
@@ -1741,6 +2122,73 @@ async function dateienHochladen() {
   }
 }
 
+/* --- Zusammenführen: Mehrere Geräte dürfen gleichzeitig arbeiten ---
+ * Verglichen werden drei Stände: der zuletzt gemeinsam abgeglichene (Basis), der dieses Geräts und der in Drive.
+ * Was nur auf einer Seite geändert wurde, wird übernommen – Einträge mit eigener Kennung (Kunden, Geräte, Mängel,
+ * Fotos, Protokolle, Nutzer …) einzeln, auch neu angelegte und gelöschte. Nur wenn auf beiden Geräten genau dasselbe
+ * Feld unterschiedlich geändert wurde, gilt der Stand dieses Geräts.
+ */
+const gleich = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const istObjekt = o => !!o && typeof o === 'object' && !Array.isArray(o);
+const idListe = a => Array.isArray(a) && a.every(x => istObjekt(x) && typeof x.id === 'string');
+function zusammenfuehren(basis, lokal, fern, konflikte, pfad = '') {
+  if (gleich(lokal, fern)) return lokal;
+  if (gleich(basis, lokal)) return fern;      // nur in Drive geändert
+  if (gleich(basis, fern)) return lokal;      // nur hier geändert
+  if (istObjekt(lokal) && istObjekt(fern)) {
+    const b = istObjekt(basis) ? basis : {}, out = {};
+    for (const k of new Set([...Object.keys(fern), ...Object.keys(lokal)])) {
+      if (k in lokal && k in fern) out[k] = zusammenfuehren(b[k], lokal[k], fern[k], konflikte, pfad + '.' + k);
+      // nur auf einer Seite vorhanden: neu angelegt oder dort geändert → behalten; auf der anderen Seite gelöscht → weg
+      else if (k in lokal) { if (!(k in b) || !gleich(b[k], lokal[k])) out[k] = lokal[k]; }
+      else if (!(k in b) || !gleich(b[k], fern[k])) out[k] = fern[k];
+    }
+    return out;
+  }
+  if (idListe(lokal) && idListe(fern)) {
+    const bm = new Map((idListe(basis) ? basis : []).map(x => [x.id, x]));
+    const lm = new Map(lokal.map(x => [x.id, x])), fernIds = new Set(fern.map(x => x.id)), out = [];
+    for (const f of fern) {
+      const l = lm.get(f.id), b = bm.get(f.id);
+      if (l) out.push(zusammenfuehren(b, l, f, konflikte, `${pfad}[${f.id}]`));
+      else if (!b || !gleich(b, f)) out.push(f);   // hier gelöscht, dort aber geändert → behalten
+    }
+    for (const l of lokal) {
+      if (fernIds.has(l.id)) continue;
+      const b = bm.get(l.id);
+      if (!b || !gleich(b, l)) out.push(l);
+    }
+    return out;
+  }
+  if (Array.isArray(lokal) && Array.isArray(fern) && lokal.length === fern.length) {   // feste Listen, z. B. Prüfpunkte
+    const b = Array.isArray(basis) && basis.length === lokal.length ? basis : [];
+    return lokal.map((x, i) => zusammenfuehren(b[i], x, fern[i], konflikte, `${pfad}[${i}]`));
+  }
+  konflikte.push(pfad);
+  return lokal;
+}
+// Stand der letzten Synchronisierung – verschlüsselt wie alle Dateien, nur auf diesem Gerät
+const BASIS_ID = '__basis';
+async function basisLaden() {
+  if (!cloud.basis) return null;
+  try { const b = await dateiGet(BASIS_ID); return b ? JSON.parse(await b.text()) : null; } catch (e) { return null; }
+}
+const basisSichern = text => dateiPut(BASIS_ID, new Blob([text], { type: 'application/json' }));
+function hinweis(text) {
+  document.querySelector('.toast')?.remove();
+  const t = Object.assign(document.createElement('div'), { className: 'toast', textContent: text });
+  t.setAttribute('role', 'status');
+  t.onclick = () => t.remove();
+  document.body.append(t);
+  setTimeout(() => t.remove(), 9000);
+}
+// Fremde Änderungen anzeigen, ohne eine gerade laufende Eingabe zu stören
+function neuZeichnen() {
+  const a = document.activeElement;
+  if (a && app.contains(a) && a.matches('input, textarea, select')) { nutzerKnopf(); return; }
+  render();
+}
+
 function syncPlanen() { clearTimeout(syncTimer); if (cloud.clientId && entsperrt()) syncTimer = setTimeout(sync, 1500); }
 async function sync() {
   if (!entsperrt()) return;
@@ -1748,32 +2196,52 @@ async function sync() {
   if (!angemeldet()) return setStatus('abgemeldet', 'Zum Synchronisieren bei Google anmelden');
   if (syncLaeuft) { syncNochmal = true; return; }
   syncLaeuft = true; setStatus('sync');
+  // Solange ein Eingabefenster offen ist, keine fremden Änderungen einspielen – es hält noch Verweise auf die Daten
+  const spaeter = () => { clearTimeout(syncTimer); syncTimer = setTimeout(sync, 4000); };
   try {
     await ordnerSichern();
     await schluesselAbgleichen();
     if (!cloud.migriert) await altdatenMigrieren();
     const fern = await fernStand();
-    const basis = cloud.basis || 0, lokal = db.stand || 0;
-    const fernNeu = !!fern && fern.stand > basis, lokalNeu = lokal > basis;
-    let laden = fernNeu && (!lokalNeu || !db.kunden.length);
-    if (fernNeu && lokalNeu && db.kunden.length) {
-      laden = confirm('Die Daten wurden auf einem anderen Gerät geändert, und auch hier gibt es ungesicherte Änderungen.\n\n' +
-        'OK = Stand aus Google Drive laden (Änderungen auf diesem Gerät gehen verloren)\n' +
-        'Abbrechen = Stand dieses Geräts hochladen (Änderungen des anderen Geräts gehen verloren)');
+    if (fern && fern.stand !== (cloud.basis || 0)) {
+      if (dlg.open) return spaeter();
+      const fernText = td.decode(await entschluesseln(await (await drive(`/drive/v3/files/${fern.id}?alt=media`)).arrayBuffer()));
+      const basis = await basisLaden();
+      if (!entsperrt()) return;
+      if (dlg.open) return spaeter();
+      // ab hier ohne Warten, damit keine Eingabe dazwischenkommt
+      const vorher = dateiIds(db), fernDb = JSON.parse(fernText);
+      const lokalNeu = (db.stand || 0) !== (cloud.basis || 0) && (db.kunden.length || nutzerListe().length);
+      const konflikte = [];
+      if (!lokalNeu) { db = migrieren(fernDb); db.stand = fern.stand; }
+      else {
+        const lokal = JSON.parse(JSON.stringify(db));
+        [basis, lokal, fernDb].forEach(o => { if (o) delete o.stand; });
+        db = migrieren(zusammenfuehren(basis, lokal, fernDb, konflikte));
+        db.stand = Math.max(Date.now(), fern.stand + 1);   // das Ergebnis muss danach hochgeladen werden
+      }
+      const nachher = new Set(dateiIds(db));
+      speichernRoh();
+      dateiDel(vorher.filter(id => !nachher.has(id))).catch(() => {});   // auf dem anderen Gerät gelöschte Fotos/Dokumente
+      cloud.basis = fern.stand; cloudSave();
+      await basisSichern(fernText);
+      neuZeichnen();
+      if (konflikte.length) hinweis(`Änderungen von einem anderen Gerät wurden übernommen. ${konflikte.length === 1 ? 'Ein Feld wurde' : konflikte.length + ' Felder wurden'} ` +
+        'auf beiden Geräten gleichzeitig geändert – dort gilt der Stand dieses Geräts.');
     }
-    if (laden) {
-      const bytes = await (await drive(`/drive/v3/files/${fern.id}?alt=media`)).arrayBuffer();
-      db = migrieren(await jsonEnt(bytes));
-      db.stand = fern.stand; await speichernRoh();
-      cloud.basis = fern.stand; cloudSave(); render();
-    } else if (!fern || lokalNeu || fernNeu) {
+    if (!fern || (db.stand || 0) !== (cloud.basis || 0)) {
       await dateienHochladen();
+      // Hat inzwischen ein anderes Gerät hochgeladen, erst dessen Stand einarbeiten – sonst ginge er verloren
+      const jetzt = await fernStand();
+      if ((jetzt ? jetzt.stand : null) !== (fern ? fern.stand : null)) { syncNochmal = true; return; }
+      if (!entsperrt()) return;
       if (!db.stand) db.stand = Date.now();
+      const text = JSON.stringify(db), stand = db.stand;
       await speichernRoh();
-      const stand = db.stand;
       const meta = { name: DATEN_NAME, mimeType: 'application/octet-stream', appProperties: { stand: String(stand) } };
-      if (!fern) meta.parents = [cloud.folderId];
-      cloud.dataId = (await driveUpload(binaer(await jsonVer(db)), meta, fern?.id)).id;
+      if (!jetzt) meta.parents = [cloud.folderId];
+      cloud.dataId = (await driveUpload(binaer(await verschluesseln(te.encode(text))), meta, jetzt?.id)).id;
+      await basisSichern(text);
       cloud.basis = stand; cloudSave();
     }
     for (const id of [...(cloud.loeschen || [])]) {
@@ -1798,6 +2266,7 @@ async function anmeldenUndSync() {
 cloudBtn.onclick = () => (cloud.clientId && !angemeldet()) ? anmeldenUndSync() : cloudDialog();
 document.getElementById('lockBtn').onclick = sperren;
 document.getElementById('scanBtn').onclick = qrScannen;
+document.getElementById('nutzerBtn').onclick = nutzerMenue;
 
 function cloudDialog() {
   const an = angemeldet();
