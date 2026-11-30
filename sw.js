@@ -1,6 +1,6 @@
 // Service Worker: macht die App installierbar und offline startbar.
 // Strategie: immer zuerst das Netz fragen (Updates kommen sofort an), bei fehlender Verbindung aus dem Cache.
-const CACHE = 'dguv-v3-app-v11';
+const CACHE = 'dguv-v3-app-v12';
 const DATEIEN = ['./', 'index.html', 'app.js', 'lib/qrcode.js', 'lib/jsQR.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'icon-180.png'];
 
 self.addEventListener('install', e => {
@@ -15,12 +15,15 @@ self.addEventListener('fetch', e => {
   const url = new URL(e.request.url);
   // Nur die eigenen App-Dateien behandeln – Google-Anmeldung und Drive laufen unverändert direkt übers Netz
   if (e.request.method !== 'GET' || url.origin !== location.origin) return;
+  const ausCache = () => caches.match(e.request, { ignoreSearch: true })
+    .then(r => r || (e.request.mode === 'navigate' ? caches.match('index.html') : undefined));
   e.respondWith(
     fetch(e.request)
       .then(antwort => {
-        if (antwort.ok) { const kopie = antwort.clone(); caches.open(CACHE).then(c => c.put(e.request, kopie)); }
-        return antwort;
+        if (antwort.ok) { const kopie = antwort.clone(); caches.open(CACHE).then(c => c.put(e.request, kopie)); return antwort; }
+        // Server liefert eine Fehlerseite (z. B. Hosting abgeschaltet): gespeicherte Kopie nehmen, falls vorhanden
+        return ausCache().then(r => r || antwort);
       })
-      .catch(() => caches.match(e.request, { ignoreSearch: true }).then(r => r || caches.match('index.html')))
+      .catch(() => ausCache().then(r => r || Response.error()))
   );
 });
