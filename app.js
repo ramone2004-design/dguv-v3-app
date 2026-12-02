@@ -1,6 +1,7 @@
 'use strict';
 /*
  * DGUV-V3 Prüfungen
+ * © 2026 Maik Feyer. Alle Rechte vorbehalten. Nutzung, Vervielfältigung und Weitergabe nur mit schriftlicher Erlaubnis des Urhebers.
  *
  * Sicherheit:
  * - Alle Kundendaten, Fotos und Dokumente werden mit AES-256-GCM verschlüsselt – im Browser und in Google Drive.
@@ -20,6 +21,7 @@ const DKEY = 'dguv-v3-dateien-verschluesselt';
 const SPERRE_MINUTEN = 10;
 const PBKDF2_RUNDEN = 600000;
 const MIN_PASSWORT = 10;
+const URHEBER = '© 2026 Maik Feyer · Alle Rechte vorbehalten · Nutzung nur mit Erlaubnis des Urhebers';
 
 const KATS = [
   { id: 'verteilungen', name: 'Verteilungen', einzahl: 'Verteilung', icon: '⚡', intervall: 48 },
@@ -391,6 +393,7 @@ function viewSperre() {
         <button class="primary voll" type="submit">Entsperren</button>
       </form>
       <p><button class="link" type="button" id="vergessenBtn">Passwort vergessen?</button></p>
+      <p class="urheber">${URHEBER}</p>
     </div>`;
     const form = document.getElementById('sperrForm');
     form.onsubmit = async e => {
@@ -810,6 +813,7 @@ function viewKunden() {
       <button class="small" data-act="import">Sicherung importieren</button>
       <span>🔒 Alle Daten sind mit deinem App-Passwort verschlüsselt – auf diesem Gerät und in Google Drive.
         Die App sperrt sich nach ${SPERRE_MINUTEN} Minuten ohne Bedienung.</span>
+      <span class="urheber">${URHEBER}</span>
     </div>`;
 }
 

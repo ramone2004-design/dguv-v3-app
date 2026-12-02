@@ -1,0 +1,26 @@
+DGUV-V3 Prüfungen
+Copyright © 2026 Maik Feyer. Alle Rechte vorbehalten.
+
+Diese Software (Quelltext, Gestaltung und alle zugehörigen Dateien) ist urheberrechtlich
+geschützt. Urheber und Inhaber aller Rechte ist Maik Feyer.
+
+Es wird KEINE Lizenz erteilt. Ohne vorherige schriftliche Erlaubnis des Urhebers ist es
+nicht gestattet, die Software ganz oder teilweise zu nutzen, zu kopieren, zu verändern,
+weiterzugeben, zu veröffentlichen oder auf anderen Servern bereitzustellen.
+
+Dass der Quelltext hier öffentlich einsehbar ist, bedeutet keine Erlaubnis zur Nutzung.
+
+Eine Nutzung ist nur im Rahmen einer schriftlichen Lizenzvereinbarung mit dem Urheber
+erlaubt und nur in dem dort vereinbarten Umfang.
+
+Anfragen zur Nutzung bitte über das GitHub-Profil des Urhebers.
+
+---
+
+Enthaltene Bibliotheken Dritter (Ordner lib/) stehen unter ihren eigenen Lizenzen:
+- qrcode.js – Copyright (c) 2009 Kazuhiko Arase, MIT-Lizenz
+  (https://opensource.org/licenses/MIT)
+- jsQR – Copyright Cosmo Wolfe, Apache License 2.0
+  (https://www.apache.org/licenses/LICENSE-2.0)
+Deren Lizenzbedingungen bleiben unberührt; dieser Vorbehalt gilt nur für die eigenen
+Dateien der App.

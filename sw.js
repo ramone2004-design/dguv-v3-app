@@ -1,6 +1,7 @@
+// DGUV-V3 Prüfungen · © 2026 Maik Feyer. Alle Rechte vorbehalten. Nutzung, Vervielfältigung und Weitergabe nur mit schriftlicher Erlaubnis des Urhebers.
 // Service Worker: macht die App installierbar und offline startbar.
 // Strategie: immer zuerst das Netz fragen (Updates kommen sofort an), bei fehlender Verbindung aus dem Cache.
-const CACHE = 'dguv-v3-app-v13';
+const CACHE = 'dguv-v3-app-v14';
 const DATEIEN = ['./', 'index.html', 'app.js', 'lib/qrcode.js', 'lib/jsQR.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'icon-180.png'];
 
 self.addEventListener('install', e => {
