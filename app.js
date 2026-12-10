@@ -947,7 +947,7 @@ function viewItem(k, g, kt, it) {
         </div>
       </div>`).join('') : '<div class="empty">Keine Mängel erfasst.</div>'}
     </div>
-    <div class="head abstand"><h2 class="sec">Dokumente</h2><button class="primary" data-act="dok-neu">+ Dokument</button></div>
+    <div class="head abstand"><h2 class="sec">Dokumente</h2><button data-act="dok-scan">📷 Scannen</button><button class="primary" data-act="dok-neu">+ Dokument</button></div>
     <div class="list">${(it.dokumente || []).length ? [...it.dokumente]
       .sort((a, b) => DOKARTEN.findIndex(x => x.id === a.art) - DOKARTEN.findIndex(x => x.id === b.art))
       .map(d => `
@@ -961,7 +961,7 @@ function viewItem(k, g, kt, it) {
           <button class="small" data-act="dok-open" data-id="${esc(d.id)}">Öffnen</button>
           <button class="small danger" data-act="dok-del" data-id="${esc(d.id)}">Löschen</button>
         </div>
-      </div>`).join('') : '<div class="empty">Noch keine Dokumente hinterlegt.<br>Pläne, Anleitungen und Prüfberichte kannst du hier ablegen.</div>'}
+      </div>`).join('') : '<div class="empty">Noch keine Dokumente hinterlegt.<br>Pläne, Anleitungen und Prüfberichte kannst du hier ablegen –<br>alte Papierpläne einfach mit „📷 Scannen“ abfotografieren.</div>'}
     </div>`;
   ladeBilder(app);
 }
@@ -1058,6 +1058,444 @@ async function dokOeffnen(id) {
     a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 60000);
   }
 }
+/* ---------- Scanner: Papierpläne abfotografieren, begradigen und als PDF ablegen ---------- */
+// Alles passiert auf dem Gerät: Blattränder finden, Perspektive entzerren, Hintergrund aufhellen, PDF bauen.
+const SCAN_MAX_QUELLE = 3000, SCAN_MAX_SEITE = 2480, SCAN_KLEIN = 320;
+const SCAN_MODI = [{ id: 'farbe', name: 'Scan (farbig)' }, { id: 'sw', name: 'Scan (schwarz-weiß)' }, { id: 'original', name: 'Foto (unverändert)' }];
+const scanCanvas = (w, h) => Object.assign(document.createElement('canvas'), { width: w, height: h });
+const scanFrei = (...c) => c.forEach(x => { if (x) x.width = x.height = 0; });   // Speicher sofort freigeben (wichtig auf iPhones)
+const scanBlob = (c, q) => new Promise((res, rej) => c.toBlob(b => b ? res(b) : rej(meldung('Das Bild konnte nicht umgewandelt werden.')), 'image/jpeg', q));
+const scanPause = () => new Promise(r => setTimeout(r, 30));   // dem Browser Zeit zum Anzeigen geben
+
+async function scanLaden(quelle, max = SCAN_MAX_QUELLE) {
+  const bmp = await createImageBitmap(quelle);
+  const f = Math.min(1, max / Math.max(bmp.width, bmp.height));
+  const c = scanCanvas(Math.max(1, Math.round(bmp.width * f)), Math.max(1, Math.round(bmp.height * f)));
+  const x = c.getContext('2d'); x.imageSmoothingQuality = 'high'; x.drawImage(bmp, 0, 0, c.width, c.height);
+  bmp.close?.();
+  return c;
+}
+function scanDrehen(c) {   // 90° im Uhrzeigersinn
+  const r = scanCanvas(c.height, c.width), x = r.getContext('2d');
+  x.translate(r.width, 0); x.rotate(Math.PI / 2); x.drawImage(c, 0, 0);
+  return r;
+}
+function scanVerkleinern(c, max) {
+  const f = Math.min(1, max / Math.max(c.width, c.height));
+  const k = scanCanvas(Math.max(1, Math.round(c.width * f)), Math.max(1, Math.round(c.height * f))), x = k.getContext('2d');
+  x.imageSmoothingQuality = 'high'; x.drawImage(c, 0, 0, k.width, k.height);
+  return k;
+}
+const scanGanz = c => { const r = Math.round(Math.min(c.width, c.height) * 0.03); return [[r, r], [c.width - r, r], [c.width - r, c.height - r], [r, c.height - r]]; };
+
+// Helles Blatt vor dunklerem Hintergrund suchen; Ergebnis: Ecken oben links, oben rechts, unten rechts, unten links
+function scanEckenFinden(c) {
+  const k = scanVerkleinern(c, 360), w = k.width, h = k.height, n = w * h;
+  const d = k.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, w, h).data;
+  scanFrei(k);
+  const L = new Uint8Array(n), hist = new Uint32Array(256);
+  for (let i = 0; i < n; i++) { const v = (d[4 * i] * 77 + d[4 * i + 1] * 150 + d[4 * i + 2] * 29) >> 8; L[i] = v; hist[v]++; }
+  let summe = 0; for (let t = 0; t < 256; t++) summe += t * hist[t];
+  let sB = 0, wB = 0, best = -1, schwelle = 128;   // Otsu: beste Trennung hell/dunkel
+  for (let t = 0; t < 256; t++) {
+    wB += hist[t]; if (!wB) continue;
+    const wF = n - wB; if (!wF) break;
+    sB += t * hist[t];
+    const v = wB * wF * (sB / wB - (summe - sB) / wF) ** 2;
+    if (v > best) { best = v; schwelle = t; }
+  }
+  // Startpunkt: heller Punkt möglichst nah an der Bildmitte
+  let start = -1;
+  for (let r = 0; r <= Math.min(w, h) / 3 && start < 0; r += 4)
+    for (const [dx, dy] of [[0, 0], [r, 0], [-r, 0], [0, r], [0, -r], [r, r], [-r, -r], [r, -r], [-r, r]]) {
+      const x = (w >> 1) + dx, y = (h >> 1) + dy;
+      if (x >= 0 && y >= 0 && x < w && y < h && L[y * w + x] > schwelle) { start = y * w + x; break; }
+    }
+  if (start < 0) return null;
+  const gesehen = new Uint8Array(n), schlange = new Int32Array(n);
+  let kopf = 0, ende = 0, anzahl = 0;
+  const ecke = [[0, 0, Infinity], [0, 0, -Infinity], [0, 0, -Infinity], [0, 0, Infinity]];   // min x+y, max x−y, max x+y, min x−y
+  schlange[ende++] = start; gesehen[start] = 1;
+  while (kopf < ende) {
+    const i = schlange[kopf++], x = i % w, y = (i / w) | 0;
+    anzahl++;
+    const s = x + y, t = x - y;
+    if (s < ecke[0][2]) ecke[0] = [x, y, s];
+    if (t > ecke[1][2]) ecke[1] = [x, y, t];
+    if (s > ecke[2][2]) ecke[2] = [x, y, s];
+    if (t < ecke[3][2]) ecke[3] = [x, y, t];
+    if (x > 0 && !gesehen[i - 1] && L[i - 1] > schwelle) { gesehen[i - 1] = 1; schlange[ende++] = i - 1; }
+    if (x < w - 1 && !gesehen[i + 1] && L[i + 1] > schwelle) { gesehen[i + 1] = 1; schlange[ende++] = i + 1; }
+    if (y > 0 && !gesehen[i - w] && L[i - w] > schwelle) { gesehen[i - w] = 1; schlange[ende++] = i - w; }
+    if (y < h - 1 && !gesehen[i + w] && L[i + w] > schwelle) { gesehen[i + w] = 1; schlange[ende++] = i + w; }
+  }
+  const p = ecke.map(([x, y]) => [x + 0.5, y + 0.5]);
+  let flaeche = 0;
+  for (let i = 0; i < 4; i++) { const [a, b] = p[i], [c2, d2] = p[(i + 1) % 4]; flaeche += a * d2 - c2 * b; }
+  if (anzahl < n * 0.08 || Math.abs(flaeche) / 2 < n * 0.12) return null;
+  // minimal nach innen, damit kein Streifen vom Untergrund am Blattrand bleibt
+  const f = c.width / w, mx = p.reduce((s, q) => s + q[0], 0) / 4, my = p.reduce((s, q) => s + q[1], 0) / 4;
+  return p.map(([x, y]) => [x + (mx - x) * 0.015, y + (my - y) * 0.015])
+    .map(([x, y]) => [Math.min(c.width, Math.max(0, x * f)), Math.min(c.height, Math.max(0, y * f))]);
+}
+
+// Projektive Abbildung von 4 Punkten auf 4 Punkte (h0…h7)
+function homographie(von, nach) {
+  const A = [], b = [];
+  for (let i = 0; i < 4; i++) {
+    const [x, y] = von[i], [u, v] = nach[i];
+    A.push([x, y, 1, 0, 0, 0, -u * x, -u * y]); b.push(u);
+    A.push([0, 0, 0, x, y, 1, -v * x, -v * y]); b.push(v);
+  }
+  for (let s = 0; s < 8; s++) {
+    let p = s;
+    for (let r = s + 1; r < 8; r++) if (Math.abs(A[r][s]) > Math.abs(A[p][s])) p = r;
+    [A[s], A[p]] = [A[p], A[s]]; [b[s], b[p]] = [b[p], b[s]];
+    if (Math.abs(A[s][s]) < 1e-9) return null;
+    for (let r = 0; r < 8; r++) {
+      if (r === s) continue;
+      const f = A[r][s] / A[s][s];
+      if (!f) continue;
+      for (let k = s; k < 8; k++) A[r][k] -= f * A[s][k];
+      b[r] -= f * b[s];
+    }
+  }
+  return b.map((v, i) => v / A[i][i]);
+}
+function scanEntzerren(quelle, ecken) {
+  const [ol, or, ur, ul] = ecken, lang = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+  let bw = Math.max(lang(ol, or), lang(ul, ur)), bh = Math.max(lang(ol, ul), lang(or, ur));
+  if (bw < 20 || bh < 20) throw meldung('Die Ecken liegen zu dicht beieinander.');
+  const v = Math.max(bw, bh) / Math.min(bw, bh);
+  if (Math.abs(v - Math.SQRT2) < 0.12) { if (bw > bh) bw = bh * Math.SQRT2; else bh = bw * Math.SQRT2; }   // DIN-A-Format einrasten
+  const f = Math.min(SCAN_MAX_SEITE / Math.max(bw, bh), 1.6);
+  const W = Math.round(bw * f), H = Math.round(bh * f);
+  const h = homographie([[0, 0], [W, 0], [W, H], [0, H]], ecken);
+  if (!h) throw meldung('Die Ecken ergeben kein gültiges Viereck.');
+  const sw = quelle.width, sh = quelle.height;
+  const q = quelle.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, sw, sh).data;
+  const ziel = scanCanvas(W, H), zx = ziel.getContext('2d'), bild = zx.createImageData(W, H), o = bild.data;
+  const maxX = sw - 1.001, maxY = sh - 1.001;
+  for (let y = 0, j = 0; y < H; y++) {
+    const Y = y + 0.5;
+    for (let x = 0; x < W; x++, j += 4) {
+      const X = x + 0.5, z = h[6] * X + h[7] * Y + 1;
+      let sx = (h[0] * X + h[1] * Y + h[2]) / z - 0.5, sy = (h[3] * X + h[4] * Y + h[5]) / z - 0.5;
+      sx = sx < 0 ? 0 : sx > maxX ? maxX : sx; sy = sy < 0 ? 0 : sy > maxY ? maxY : sy;
+      const x0 = sx | 0, y0 = sy | 0, fx = sx - x0, fy = sy - y0;
+      const a = (y0 * sw + x0) * 4, b = a + 4, c = a + sw * 4, d = c + 4;
+      const w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy;
+      o[j] = q[a] * w00 + q[b] * w10 + q[c] * w01 + q[d] * w11;
+      o[j + 1] = q[a + 1] * w00 + q[b + 1] * w10 + q[c + 1] * w01 + q[d + 1] * w11;
+      o[j + 2] = q[a + 2] * w00 + q[b + 2] * w10 + q[c + 2] * w01 + q[d + 2] * w11;
+      o[j + 3] = 255;
+    }
+  }
+  zx.putImageData(bild, 0, 0);
+  return ziel;
+}
+
+// Papier gleichmäßig weiß machen (Schatten, Vergilbung), Schrift und Linien kräftiger – farbig oder schwarz-weiß
+function scanFiltern(c, modus) {
+  const w = c.width, h = c.height, aus = scanCanvas(w, h), ax = aus.getContext('2d');
+  ax.drawImage(c, 0, 0);
+  if (modus === 'original') return aus;
+  const img = ax.getImageData(0, 0, w, h), d = img.data;
+  const kanaele = modus === 'sw' ? [-1] : [0, 1, 2];   // −1 = Helligkeit
+  const wert = (j, k) => k < 0 ? (d[j] * 77 + d[j + 1] * 150 + d[j + 2] * 29) >> 8 : d[j + k];
+  const zelle = Math.max(4, Math.ceil(Math.max(w, h) / 40)), gw = Math.ceil(w / zelle), gh = Math.ceil(h / zelle);
+  // Papierhelligkeit je Feld: der hellste Teil (90 %) – Schrift und Linien zählen so nicht mit
+  const gitter = kanaele.map(k => {
+    const g = new Float32Array(gw * gh), hist = new Uint32Array(64);
+    for (let gy = 0; gy < gh; gy++) for (let gx = 0; gx < gw; gx++) {
+      hist.fill(0); let anz = 0;
+      const y1 = Math.min(h, (gy + 1) * zelle), x1 = Math.min(w, (gx + 1) * zelle);
+      for (let y = gy * zelle; y < y1; y += 2) for (let x = gx * zelle; x < x1; x += 2) { hist[wert((y * w + x) * 4, k) >> 2]++; anz++; }
+      let summe = 0, s = 0;
+      for (; s < 63; s++) { summe += hist[s]; if (summe >= anz * 0.9) break; }
+      g[gy * gw + gx] = s * 4 + 2;
+    }
+    // große dunkle Flächen nicht für Papier halten: Maximum der Nachbarn, dann glätten
+    const nachbarn = (q, fn) => { const r = new Float32Array(q.length);
+      for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++) {
+        const werte = [];
+        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) { const yy = y + dy, xx = x + dx; if (yy >= 0 && xx >= 0 && yy < gh && xx < gw) werte.push(q[yy * gw + xx]); }
+        r[y * gw + x] = fn(werte);
+      } return r; };
+    return nachbarn(nachbarn(g, v => Math.max(...v)), v => v.reduce((a, b) => a + b, 0) / v.length);
+  });
+  const staerke = modus === 'sw' ? 1.9 : 1.5, weiss = modus === 'sw' ? 228 : 238;
+  for (let y = 0; y < h; y++) {
+    let gyf = (y + 0.5) / zelle - 0.5; gyf = gyf < 0 ? 0 : gyf > gh - 1 ? gh - 1 : gyf;
+    const y0 = gyf | 0, y1 = Math.min(y0 + 1, gh - 1), fy = gyf - y0;
+    for (let x = 0; x < w; x++) {
+      let gxf = (x + 0.5) / zelle - 0.5; gxf = gxf < 0 ? 0 : gxf > gw - 1 ? gw - 1 : gxf;
+      const x0 = gxf | 0, x1 = Math.min(x0 + 1, gw - 1), fx = gxf - x0, j = (y * w + x) * 4;
+      kanaele.forEach((k, n) => {
+        const g = gitter[n];
+        const hg = (g[y0 * gw + x0] * (1 - fx) + g[y0 * gw + x1] * fx) * (1 - fy) + (g[y1 * gw + x0] * (1 - fx) + g[y1 * gw + x1] * fx) * fy;
+        let v = wert(j, k) * 255 / (hg > 50 ? hg : 50);
+        v = 255 - (255 - (v > 255 ? 255 : v)) * staerke;
+        v = v > weiss ? 255 : v < 0 ? 0 : v;
+        if (k < 0) d[j] = d[j + 1] = d[j + 2] = v; else d[j + k] = v;
+      });
+    }
+  }
+  ax.putImageData(img, 0, 0);
+  return aus;
+}
+
+/* --- PDF aus JPEG-Bildern: eine Seite je Bild, lange Seite 297 mm --- */
+function jpegInfo(b) {
+  for (let i = 2; i + 9 < b.length;) {
+    if (b[i] !== 0xFF) { i++; continue; }
+    const m = b[i + 1];
+    if (m === 0xD8 || m === 0x01 || (m >= 0xD0 && m <= 0xD7) || m === 0xFF) { i += m === 0xFF ? 1 : 2; continue; }
+    if (m >= 0xC0 && m <= 0xCF && m !== 0xC4 && m !== 0xC8 && m !== 0xCC) return { h: (b[i + 5] << 8) | b[i + 6], w: (b[i + 7] << 8) | b[i + 8], k: b[i + 9] };
+    i += 2 + ((b[i + 2] << 8) | b[i + 3]);
+  }
+  return null;
+}
+function pdfAusBildern(bilder, titel) {
+  const teile = [], lage = []; let pos = 0;
+  const dazu = x => { const b = typeof x === 'string' ? te.encode(x) : x; teile.push(b); pos += b.length; };
+  const objekt = (nr, inhalt) => { lage[nr] = pos; dazu(`${nr} 0 obj\n`); inhalt(); dazu('\nendobj\n'); };
+  const utf16 = s => '<FEFF' + [...s].map(z => { const c = z.codePointAt(0);
+    if (c < 0x10000) return c.toString(16).padStart(4, '0');
+    const v = c - 0x10000; return ((v >> 10) + 0xD800).toString(16) + ((v & 0x3FF) + 0xDC00).toString(16); }).join('').toUpperCase() + '>';
+  const jetzt = new Date(), zwei = n => String(n).padStart(2, '0');
+  const stempel = `D:${jetzt.getFullYear()}${zwei(jetzt.getMonth() + 1)}${zwei(jetzt.getDate())}${zwei(jetzt.getHours())}${zwei(jetzt.getMinutes())}${zwei(jetzt.getSeconds())}`;
+  dazu('%PDF-1.4\n'); dazu(new Uint8Array([37, 226, 227, 207, 211, 10]));
+  objekt(1, () => dazu('<< /Type /Catalog /Pages 2 0 R >>'));
+  objekt(2, () => dazu(`<< /Type /Pages /Kids [${bilder.map((_, i) => `${4 + 3 * i} 0 R`).join(' ')}] /Count ${bilder.length} >>`));
+  objekt(3, () => dazu(`<< /Title ${utf16(titel)} /Producer (DGUV-V3 Pruefungen) /CreationDate (${stempel}) >>`));
+  bilder.forEach((b, i) => {
+    const pw = b.w >= b.h ? 842 : Math.round(842 * b.w / b.h), ph = b.w >= b.h ? Math.round(842 * b.h / b.w) : 842;
+    const farbe = b.k === 1 ? '/DeviceGray' : b.k === 4 ? '/DeviceCMYK' : '/DeviceRGB';
+    const inhalt = `q ${pw} 0 0 ${ph} 0 0 cm /Bild Do Q`;
+    objekt(4 + 3 * i, () => dazu(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pw} ${ph}] /Resources << /XObject << /Bild ${6 + 3 * i} 0 R >> >> /Contents ${5 + 3 * i} 0 R >>`));
+    objekt(5 + 3 * i, () => dazu(`<< /Length ${inhalt.length} >>\nstream\n${inhalt}\nendstream`));
+    objekt(6 + 3 * i, () => { dazu(`<< /Type /XObject /Subtype /Image /Width ${b.w} /Height ${b.h} /ColorSpace ${farbe} /BitsPerComponent 8 /Filter /DCTDecode /Length ${b.bytes.length} >>\nstream\n`); dazu(b.bytes); dazu('\nendstream'); });
+  });
+  const anzahl = 4 + 3 * bilder.length, xref = pos;
+  dazu(`xref\n0 ${anzahl}\n0000000000 65535 f \n` + lage.slice(1).map(o => String(o).padStart(10, '0') + ' 00000 n \n').join(''));
+  dazu(`trailer\n<< /Size ${anzahl} /Root 1 0 R /Info 3 0 R >>\nstartxref\n${xref}\n%%EOF\n`);
+  return new Blob(teile, { type: 'application/pdf' });
+}
+
+/* --- Dialog --- */
+function dokScannen(it, kt) {
+  const seiten = [];   // { quelle: Blob, ecken, bild: Blob, klein: Canvas, vorschau: { [modus]: Canvas } }
+  const stand = { art: 'plan', modus: 'farbe', name: `${dokArt('plan', kt)} ${it.name}`.trim(), autoKamera: true };
+  const schliessen = () => { dlg.oncancel = null; dlg.close(); seiten.forEach(s => scanFrei(s.klein, ...Object.values(s.vorschau || {}))); };
+  const verwerfenOk = () => !seiten.length || confirm('Gescannte Seiten verwerfen?');
+  dlg.oncancel = e => { e.preventDefault(); if (verwerfenOk()) schliessen(); };
+  dlg.addEventListener('close', () => { dlg.oncancel = null; dlg.classList.remove('breit'); }, { once: true });   // auch beim automatischen Sperren
+  dlg.classList.add('breit');
+
+  const vorschau = s => {
+    s.vorschau ||= {};
+    return s.vorschau[stand.modus] ||= scanFiltern(s.klein, stand.modus);
+  };
+  // Neue oder geänderte Ecken übernehmen: begradigen und platzsparend merken
+  const seiteFertig = async (s, quelle) => {
+    const bild = scanEntzerren(quelle, s.ecken);
+    s.bild = await scanBlob(bild, 0.92);
+    if (!s.quelle) s.quelle = await scanBlob(quelle, 0.9);
+    scanFrei(s.klein, ...Object.values(s.vorschau || {}));
+    s.klein = scanVerkleinern(bild, SCAN_KLEIN); s.vorschau = {};
+    scanFrei(bild);
+  };
+  const fotosLesen = async (dateien, status) => {
+    if (dateien.length === 1) {
+      status.textContent = 'Foto wird geladen …'; await scanPause();
+      const quelle = await scanLaden(dateien[0]);
+      return eckenAnsicht({ ecken: scanEckenFinden(quelle) || scanGanz(quelle) }, quelle, true);
+    }
+    for (const [i, f] of dateien.entries()) {   // mehrere Bilder: Ränder automatisch, Anpassen danach per Tipp auf die Seite
+      status.textContent = `Bild ${i + 1} von ${dateien.length} wird begradigt …`; await scanPause();
+      const quelle = await scanLaden(f), s = { ecken: scanEckenFinden(quelle) || scanGanz(quelle) };
+      await seiteFertig(s, quelle); scanFrei(quelle);
+      seiten.push(s);
+    }
+    uebersicht();
+  };
+
+  function uebersicht() {
+    const knopf = (s, i) => `<div class="scanseite">
+        <button type="button" class="thumb scanthumb" data-ecken="${i}" title="Seite ${i + 1}: Ränder anpassen"></button>
+        <span>Seite ${i + 1}</span>
+        <div class="scanknoepfe">${i ? `<button type="button" class="small" data-hoch="${i}" title="Eine Seite nach vorne" aria-label="Seite ${i + 1} nach vorne">↑</button>` : ''}
+          <button type="button" class="small danger" data-weg="${i}" title="Seite entfernen" aria-label="Seite ${i + 1} entfernen">✕</button></div></div>`;
+    dlg.innerHTML = `<form method="dialog"><h2>Plan scannen</h2>
+      <p class="sub">${seiten.length ? 'Tipp auf eine Seite, um die Ränder anzupassen.' :
+        'Plan möglichst flach und hell fotografieren, mit etwas Rand drumherum. Die App schneidet das Blatt aus und begradigt es.'}</p>
+      <div class="scanseiten">${seiten.map(knopf).join('')}</div>
+      <div class="scanknoepfe">
+        <button type="button" class="primary" data-kamera>📷 ${seiten.length ? 'Weitere Seite fotografieren' : 'Seite fotografieren'}</button>
+        <button type="button" data-galerie>Bild wählen …</button>
+        <input type="file" accept="image/*" capture="environment" hidden data-kameradatei>
+        <input type="file" accept="image/*" multiple hidden data-galeriedatei></div>
+      <div class="scanstatus" role="status" aria-live="polite"></div>
+      <div class="two">
+        <label>Art<select name="art">${DOKARTEN.map(a => `<option value="${a.id}" ${a.id === stand.art ? 'selected' : ''}>${dokArt(a.id, kt)}</option>`).join('')}</select></label>
+        <label>Darstellung<select name="modus">${SCAN_MODI.map(m => `<option value="${m.id}" ${m.id === stand.modus ? 'selected' : ''}>${m.name}</option>`).join('')}</select></label></div>
+      ${feld('Bezeichnung', 'name', stand.name, 'required maxlength="100"')}
+      <div class="fehlertext" data-fehler></div>
+      <div class="dlg-actions"><button type="button" data-close>Abbrechen</button><button class="primary" type="submit" ${seiten.length ? '' : 'disabled'}>Als PDF speichern</button></div></form>`;
+    const form = dlg.querySelector('form'), status = dlg.querySelector('.scanstatus'), fehler = dlg.querySelector('[data-fehler]');
+    const kamera = dlg.querySelector('[data-kameradatei]'), galerie = dlg.querySelector('[data-galeriedatei]');
+    const thumbs = () => dlg.querySelectorAll('[data-ecken]').forEach(b => {
+      const v = vorschau(seiten[+b.dataset.ecken]), c = scanCanvas(v.width, v.height);
+      c.getContext('2d').drawImage(v, 0, 0); b.replaceChildren(c);
+    });
+    thumbs();
+    const lesen = async input => {
+      const dateien = [...input.files]; input.value = '';
+      if (!dateien.length) return;
+      form.querySelectorAll('button').forEach(b => b.disabled = true);
+      try { await fotosLesen(dateien, status); }
+      catch (e) { uebersicht(); dlg.querySelector('[data-fehler]').textContent = e.nachricht || 'Das Foto konnte nicht gelesen werden.'; }
+    };
+    kamera.onchange = () => lesen(kamera); galerie.onchange = () => lesen(galerie);
+    dlg.querySelector('[data-kamera]').onclick = () => kamera.click();
+    dlg.querySelector('[data-galerie]').onclick = () => galerie.click();
+    dlg.querySelector('[data-close]').onclick = () => { if (verwerfenOk()) schliessen(); };
+    form.art.onchange = () => {
+      const alt = `${dokArt(stand.art, kt)} ${it.name}`.trim();
+      stand.art = form.art.value;
+      if (form.name.value.trim() === alt) form.name.value = stand.name = `${dokArt(stand.art, kt)} ${it.name}`.trim();
+    };
+    form.modus.onchange = () => { stand.modus = form.modus.value; thumbs(); };
+    form.name.oninput = () => { stand.name = form.name.value; };
+    form.onclick = async e => {
+      const b = e.target.closest('button'); if (!b) return;
+      if (b.dataset.weg) { const [s] = seiten.splice(+b.dataset.weg, 1); scanFrei(s.klein, ...Object.values(s.vorschau)); return uebersicht(); }
+      if (b.dataset.hoch) { const i = +b.dataset.hoch; [seiten[i - 1], seiten[i]] = [seiten[i], seiten[i - 1]]; return uebersicht(); }
+      if (b.dataset.ecken) {
+        const s = seiten[+b.dataset.ecken];
+        status.textContent = 'Foto wird geladen …'; await scanPause();
+        return eckenAnsicht(s, await scanLaden(s.quelle), false);
+      }
+    };
+    form.onsubmit = async e => {
+      e.preventDefault();
+      const name = form.name.value.trim();
+      if (!name) { fehler.textContent = 'Bitte eine Bezeichnung eingeben.'; return; }
+      const knoepfe = form.querySelectorAll('button, select, input'); knoepfe.forEach(b => b.disabled = true);
+      try {
+        const bilder = [];
+        for (const [i, s] of seiten.entries()) {
+          status.textContent = `PDF wird erstellt – Seite ${i + 1} von ${seiten.length} …`; await scanPause();
+          const voll = await scanLaden(s.bild, Infinity), fertig = scanFiltern(voll, stand.modus);
+          const bytes = new Uint8Array(await (await scanBlob(fertig, stand.modus === 'sw' ? 0.72 : 0.8)).arrayBuffer());
+          scanFrei(voll, fertig);
+          const info = jpegInfo(bytes);
+          if (!info) throw meldung('Das Bild konnte nicht umgewandelt werden.');
+          bilder.push({ ...info, bytes });
+        }
+        const pdf = pdfAusBildern(bilder, name), id = uid();
+        if (!entsperrt()) return;
+        await dateiPut(id, pdf);
+        (it.dokumente ||= []).push({ id, art: stand.art, name, datei: dateiname(name) + '.pdf', typ: 'application/pdf', datum: heute(), seiten: bilder.length });
+        speichern(); schliessen(); render();
+      } catch (err) {
+        knoepfe.forEach(b => b.disabled = false); status.textContent = '';
+        fehler.textContent = err.nachricht || 'Das PDF konnte nicht erstellt werden. Möglicherweise ist der Speicher des Geräts voll.';
+      }
+    };
+    if (!seiten.length && stand.autoKamera) { stand.autoKamera = false; kamera.click(); }   // gleich die Kamera öffnen
+  }
+
+  // Ränder anpassen: vier Punkte auf die Blattecken ziehen
+  function eckenAnsicht(s, quelle, neu) {
+    let ecken = s.ecken.map(p => [...p]);
+    dlg.innerHTML = `<form method="dialog"><h2>Ränder anpassen</h2>
+      <p class="sub">Zieh die vier Punkte auf die Ecken des Plans.</p>
+      <canvas class="scanecken" aria-label="Foto mit den vier Eckpunkten des Plans"></canvas>
+      <div class="scanknoepfe" style="margin-top:10px">
+        <button type="button" class="small" data-drehen>↻ Drehen</button>
+        <button type="button" class="small" data-auto>Ränder suchen</button>
+        <button type="button" class="small" data-ganz>Ganzes Foto</button></div>
+      <div class="scanstatus" role="status" aria-live="polite"></div>
+      <div class="fehlertext" data-fehler></div>
+      <div class="dlg-actions"><button type="button" data-zurueck>${neu ? 'Foto verwerfen' : 'Zurück'}</button><button class="primary" type="submit">Übernehmen</button></div></form>`;
+    const form = dlg.querySelector('form'), cv = dlg.querySelector('canvas'), x = cv.getContext('2d'), status = dlg.querySelector('.scanstatus');
+    let a = 1, zug = -1, lupe = null;
+    const groesse = () => {
+      a = Math.min(1, 1400 / Math.max(quelle.width, quelle.height));
+      cv.width = Math.round(quelle.width * a); cv.height = Math.round(quelle.height * a);
+      const maxB = form.clientWidth || 600, maxH = Math.max(220, innerHeight * 0.58);
+      const f = Math.min(maxB / cv.width, maxH / cv.height);
+      cv.style.width = Math.round(cv.width * f) + 'px'; cv.style.height = Math.round(cv.height * f) + 'px';
+    };
+    const zeichnen = () => {
+      const r = cv.width / cv.getBoundingClientRect().width || 1;   // Canvas-Pixel je Bildschirmpixel
+      x.drawImage(quelle, 0, 0, cv.width, cv.height);
+      const p = ecken.map(([u, v]) => [u * a, v * a]);
+      x.fillStyle = 'rgba(0,0,0,.45)'; x.beginPath(); x.rect(0, 0, cv.width, cv.height);
+      x.moveTo(...p[0]); p.slice(1).forEach(q => x.lineTo(...q)); x.closePath(); x.fill('evenodd');
+      x.strokeStyle = '#2f8cff'; x.lineWidth = 3 * r; x.beginPath(); x.moveTo(...p[0]); p.slice(1).forEach(q => x.lineTo(...q)); x.closePath(); x.stroke();
+      p.forEach(([u, v], i) => { x.beginPath(); x.arc(u, v, (i === zug ? 13 : 10) * r, 0, 2 * Math.PI); x.fillStyle = 'rgba(47,140,255,.35)'; x.fill(); x.lineWidth = 3 * r; x.strokeStyle = '#fff'; x.stroke(); });
+      if (zug >= 0 && lupe) {   // Lupe, damit der Finger die Ecke nicht verdeckt
+        const R = 55 * r, Z = 2.5, [u, v] = p[zug], lx = u < cv.width / 2 ? cv.width - R - 8 * r : R + 8 * r, ly = R + 8 * r;
+        x.save(); x.beginPath(); x.arc(lx, ly, R, 0, 2 * Math.PI); x.clip();
+        x.drawImage(quelle, (u - R / Z) / a, (v - R / Z) / a, (2 * R / Z) / a, (2 * R / Z) / a, lx - R, ly - R, 2 * R, 2 * R);
+        x.strokeStyle = '#2f8cff'; x.lineWidth = 2 * r; x.beginPath(); x.moveTo(lx - 12 * r, ly); x.lineTo(lx + 12 * r, ly); x.moveTo(lx, ly - 12 * r); x.lineTo(lx, ly + 12 * r); x.stroke();
+        x.restore(); x.beginPath(); x.arc(lx, ly, R, 0, 2 * Math.PI); x.lineWidth = 3 * r; x.strokeStyle = '#fff'; x.stroke();
+      }
+    };
+    const punkt = e => { const b = cv.getBoundingClientRect(); return [(e.clientX - b.left) * cv.width / b.width / a, (e.clientY - b.top) * cv.height / b.height / a]; };
+    cv.onpointerdown = e => {
+      const [u, v] = punkt(e), b = cv.getBoundingClientRect(), proPx = cv.width / b.width / a;
+      let best = -1, abst = 48 * proPx;
+      ecken.forEach(([eu, ev], i) => { const d = Math.hypot(eu - u, ev - v); if (d < abst) { abst = d; best = i; } });
+      if (best < 0) return;
+      e.preventDefault(); cv.setPointerCapture?.(e.pointerId); zug = best; lupe = true; zeichnen();
+    };
+    cv.onpointermove = e => {
+      if (zug < 0) return;
+      const [u, v] = punkt(e);
+      ecken[zug] = [Math.min(quelle.width, Math.max(0, u)), Math.min(quelle.height, Math.max(0, v))];
+      zeichnen();
+    };
+    cv.onpointerup = cv.onpointercancel = () => { zug = -1; lupe = null; zeichnen(); };
+    dlg.querySelector('[data-drehen]').onclick = () => {
+      const alt = quelle; quelle = scanDrehen(alt); scanFrei(alt);
+      s.quelle = null;   // gedrehtes Foto wird beim Übernehmen neu gemerkt
+      ecken = scanEckenFinden(quelle) || scanGanz(quelle); groesse(); zeichnen();
+    };
+    dlg.querySelector('[data-auto]').onclick = () => {
+      const g = scanEckenFinden(quelle);
+      status.textContent = g ? '' : 'Keine Blattränder erkannt – bitte die Punkte von Hand setzen.';
+      ecken = g || scanGanz(quelle); zeichnen();
+    };
+    dlg.querySelector('[data-ganz]').onclick = () => { ecken = [[0, 0], [quelle.width, 0], [quelle.width, quelle.height], [0, quelle.height]]; zeichnen(); };
+    dlg.querySelector('[data-zurueck]').onclick = () => { scanFrei(quelle); uebersicht(); };
+    form.onsubmit = async e => {
+      e.preventDefault();
+      form.querySelectorAll('button').forEach(b => b.disabled = true);
+      status.textContent = 'Wird begradigt …'; await scanPause();
+      try {
+        s.ecken = ecken;
+        await seiteFertig(s, quelle);
+        scanFrei(quelle);
+        if (neu) seiten.push(s);
+        uebersicht();
+      } catch (err) {
+        form.querySelectorAll('button').forEach(b => b.disabled = false); status.textContent = '';
+        dlg.querySelector('[data-fehler]').textContent = err.nachricht || 'Das Foto konnte nicht begradigt werden.';
+      }
+    };
+    if (!dlg.open) dlg.showModal();
+    groesse(); zeichnen();
+  }
+
+  dlg.innerHTML = '';
+  dlg.showModal();
+  uebersicht();
+}
+
 async function fotoDialog(mangel, fid) {
   const blob = await dateiHolen(fid);
   const url = blob ? URL.createObjectURL(blob) : '';
@@ -1665,6 +2103,7 @@ app.addEventListener('click', e => {
     case 'foto-neu': fotoZiel = item.maengel.find(x => x.id === id); return document.getElementById('fotoFile').click();
     case 'foto-zeigen': return fotoDialog(item.maengel.find(x => x.id === b.dataset.mangel), id);
     case 'dok-neu': return dokForm(item, kt);
+    case 'dok-scan': return dokScannen(item, kt);
     case 'dok-open': return dokOeffnen(id);
     case 'dok-del': return weg(item.dokumente, d => `Dokument „${d.name}“ löschen?`, true);
     case 'mangel-toggle': {
