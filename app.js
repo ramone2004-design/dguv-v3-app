@@ -264,6 +264,45 @@ function badges(items) {
 }
 const alleItems = k => k.gebaeude.flatMap(g => g.items);
 
+/* ---------- Suche und Filter ---------- */
+// Nur im Arbeitsspeicher – Suchbegriffe werden nirgends gespeichert
+const suche = { text: '', filter: '' };
+const FILTER = [['', 'Alle'], ['faellig', 'Fällig'], ['mangel', 'Mangel'], ['geprueft', 'Geprüft']];
+// Fällig: überfällig oder in den nächsten 30 Tagen fällig – auch wenn zusätzlich ein Mangel offen ist
+const faelligBald = it => { const f = faellig(it); return !!f && (f - new Date()) / 864e5 <= 30; };
+const passtFilter = it => !suche.filter
+  || (suche.filter === 'faellig' ? faelligBald(it)
+    : suche.filter === 'mangel' ? (it.maengel || []).some(m => !m.behoben)
+    : status(it) === 'ok');
+// Groß-/Kleinschreibung und Umlaute egal: „kuche“ und „kueche“ finden „Küche“
+const normal = s => String(s ?? '').toLocaleLowerCase('de').replace(/ß/g, 'ss').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+  .replace(/([aou])e/g, '$1');
+const suchWoerter = () => normal(suche.text).split(/\s+/).filter(Boolean);
+const passtText = (woerter, ...felder) => { const h = normal(felder.join(' ')); return woerter.every(w => h.includes(w)); };
+const sucheAktiv = () => !!(suche.text.trim() || suche.filter);
+// Bauteil passt zu Suchtext und Filter? Gesucht wird in Name, Standort, Bemerkung, Gebäudeteil, Kunde und Art
+function itemPasst(k, g, it, woerter = suchWoerter()) {
+  const kt = KATS.find(x => x.id === it.typ);
+  return passtFilter(it) && passtText(woerter, it.name, it.standort, it.bemerkung, g.name, k.name, k.ort, kt?.name, kt?.einzahl);
+}
+// Beim Filter „Fällig“ das Dringendste zuerst
+const trefferSortieren = liste => suche.filter === 'faellig'
+  ? liste.sort((a, b) => (faellig(a.it) || 0) - (faellig(b.it) || 0)) : liste;
+let trefferAnzeigen = null;   // baut die Trefferliste der aktuellen Ansicht neu auf (ohne das Suchfeld anzufassen)
+function trefferZeigen() {
+  const t = document.getElementById('treffer');
+  if (t && trefferAnzeigen) t.innerHTML = trefferAnzeigen();
+}
+function suchLeiste(platzhalter) {
+  return `<div class="suchleiste">
+    <input type="search" id="suchfeld" placeholder="${esc(platzhalter)}" value="${esc(suche.text)}"
+      autocomplete="off" enterkeyhint="search" aria-label="Suchen">
+    <div class="umschalter"><span role="group" aria-label="Nach Status filtern">${FILTER.map(([id, t]) =>
+      `<button class="${suche.filter === id ? 'aktiv' : ''}" data-act="filter" data-id="${id}" aria-pressed="${suche.filter === id}">${t}</button>`).join('')}</span></div>
+  </div>`;
+}
+const trefferZahl = n => `<p class="trefferinfo">${n} Treffer${suche.filter ? ` · Filter: ${FILTER.find(f => f[0] === suche.filter)[1]}` : ''}</p>`;
+
 /* ---------- Sperre ---------- */
 const entsperrt = () => !!dek && !!db;
 let letzteAktivitaet = Date.now();
@@ -339,6 +378,7 @@ function render() {
     return viewSperre();
   }
   nutzerKnopf();
+  trefferAnzeigen = null;
   // Erst arbeiten, wenn auf diesem Gerät ein Nutzer gewählt ist (die Adresse bleibt erhalten, z. B. nach einem QR-Scan)
   if (!aktuellerNutzer()) {
     crumbs.innerHTML = ''; document.getElementById('bottom').innerHTML = '';
@@ -791,6 +831,19 @@ function viewKunden() {
         <button class="${alle ? '' : 'aktiv'}" data-act="ansicht" data-id="meine" aria-pressed="${!alle}">Meine Kunden</button>
         <button class="${alle ? 'aktiv' : ''}" data-act="ansicht" data-id="alle" aria-pressed="${alle}">Alle Kunden</button>
       </span></div></div>
+    ${db.kunden.length ? suchLeiste('🔍 Kunde, Verteilung, Maschine …') : ''}
+    <div id="treffer"></div>
+    <div class="foot">
+      <button class="small" data-act="nutzer-verwalten">Nutzer verwalten</button>
+      <button class="small" data-act="vorlagen">Prüfprotokolle: Vorlagen &amp; Messgerät</button>
+      <button class="small" data-act="kunde-import">Kunde aus Importdatei hinzufügen</button>
+      <button class="small" data-act="export">Datensicherung exportieren</button>
+      <button class="small" data-act="import">Sicherung importieren</button>
+      <span>🔒 Alle Daten sind mit deinem App-Passwort verschlüsselt – auf diesem Gerät und in Google Drive.
+        Die App sperrt sich nach ${SPERRE_MINUTEN} Minuten ohne Bedienung.</span>
+      <span class="urheber">${URHEBER}</span>
+    </div>`;
+  trefferAnzeigen = () => sucheAktiv() ? kundenSuche(alle) : `
     <div class="list">${liste.length ? liste.map(k => `
       <div class="row">
         <a class="main" href="#/k/${k.id}">
@@ -804,17 +857,33 @@ function viewKunden() {
           <button class="small danger" data-act="kunde-del" data-id="${k.id}">Löschen</button>
         </div>
       </div>`).join('') : `<div class="empty">${leer}</div>`}
-    </div>
-    <div class="foot">
-      <button class="small" data-act="nutzer-verwalten">Nutzer verwalten</button>
-      <button class="small" data-act="vorlagen">Prüfprotokolle: Vorlagen &amp; Messgerät</button>
-      <button class="small" data-act="kunde-import">Kunde aus Importdatei hinzufügen</button>
-      <button class="small" data-act="export">Datensicherung exportieren</button>
-      <button class="small" data-act="import">Sicherung importieren</button>
-      <span>🔒 Alle Daten sind mit deinem App-Passwort verschlüsselt – auf diesem Gerät und in Google Drive.
-        Die App sperrt sich nach ${SPERRE_MINUTEN} Minuten ohne Bedienung.</span>
-      <span class="urheber">${URHEBER}</span>
     </div>`;
+  trefferZeigen();
+}
+// Suche über alle sichtbaren Kunden: passende Kunden und passende Bauteile aller Arten
+function kundenSuche(alle) {
+  const w = suchWoerter();
+  const finden = kunden => ({
+    kunden: !suche.filter && w.length ? kunden.filter(k => passtText(w, k.name, k.ort)) : [],
+    items: trefferSortieren(kunden.flatMap(k => k.gebaeude.flatMap(g =>
+      g.items.filter(it => itemPasst(k, g, it, w)).map(it => ({ k, g, it }))))),
+  });
+  const t = finden(sichtbareKunden());
+  // In „Meine Kunden“ auf weitere Treffer bei den Kollegen hinweisen
+  let mehr = 0;
+  if (!alle) { const rest = finden(db.kunden.filter(k => !sichtbareKunden().includes(k))); mehr = rest.kunden.length + rest.items.length; }
+  const n = t.kunden.length + t.items.length;
+  return `${trefferZahl(n)}
+    <div class="list">${t.kunden.map(k => `
+      <div class="row"><a class="main" href="#/k/${k.id}">
+        <div class="title">👤 ${esc(k.name)}</div>
+        <div class="sub">Kunde${k.ort ? ' · ' + esc(k.ort) : ''}</div>
+        ${badges(alleItems(k))}
+      </a></div>`).join('')}
+      ${t.items.map(x => itemRow(x.k, x.g, x.it, true, true)).join('')}
+      ${n ? '' : '<div class="empty">Nichts gefunden.</div>'}
+    </div>
+    ${mehr ? `<p class="trefferinfo">Weitere ${mehr} Treffer bei den Kunden deiner Kollegen – umschalten auf <button class="link" data-act="ansicht" data-id="alle">Alle Kunden</button>.</p>` : ''}`;
 }
 
 function viewKunde(k) {
@@ -855,16 +924,22 @@ function viewItems(k, g, kt) {
   app.innerHTML = `
     <div class="head"><h1>${kt.icon} ${kt.name}</h1><button class="primary" data-act="item-neu">+ ${kt.einzahl}</button>
       <p>${esc(k.name)} · ${esc(g.name)}</p></div>
-    <div class="list">${items.length ? items.map(it => itemRow(k, g, it, false)).join('')
-      : `<div class="empty">Noch keine ${kt.name} in diesem Gebäudeteil.</div>`}
-    </div>`;
+    ${items.length ? suchLeiste(`${kt.name} durchsuchen …`) : ''}
+    <div id="treffer"></div>`;
+  trefferAnzeigen = () => {
+    if (!items.length) return `<div class="list"><div class="empty">Noch keine ${kt.name} in diesem Gebäudeteil.</div></div>`;
+    const t = sucheAktiv() ? trefferSortieren(items.filter(it => itemPasst(k, g, it)).map(it => ({ it }))).map(x => x.it) : items;
+    return `${sucheAktiv() ? trefferZahl(t.length) : ''}<div class="list">${t.length ? t.map(it => itemRow(k, g, it, false)).join('')
+      : '<div class="empty">Nichts gefunden.</div>'}</div>`;
+  };
+  trefferZeigen();
 }
 
-function itemRow(k, g, it, mitPfad) {
-  const s = status(it), f = faellig(it);
+function itemRow(k, g, it, mitPfad, mitArt) {
+  const s = status(it), f = faellig(it), kt = mitArt && KATS.find(x => x.id === it.typ);
   return `<div class="row">
     <a class="main" href="#/k/${k.id}/g/${g.id}/${it.typ}/${it.id}">
-      <div class="title">${esc(it.name)}</div>
+      <div class="title">${kt ? kt.icon + ' ' : ''}${esc(it.name)}</div>
       ${mitPfad ? `<div class="sub">${esc(k.name)} · ${esc(g.name)}</div>` : ''}
       <div class="sub">${it.standort ? esc(it.standort) + ' · ' : ''}Letzte Prüfung: ${datum(it.letztePruefung)}${f ? ' · Nächste: ' + datumDE(f) : ''}</div>
       <div class="badges"><span class="badge ${STATUS[s][0]}">${STATUS[s][1]}</span></div>
@@ -878,13 +953,21 @@ function itemRow(k, g, it, mitPfad) {
 
 // Alle Bauteile einer Kategorie – für einen Kunden oder über alle Kunden
 function viewListe(kunde, kt) {
-  const rows = (kunde ? [kunde] : sichtbareKunden()).flatMap(k => k.gebaeude.flatMap(g =>
-    g.items.filter(i => i.typ === kt.id).map(it => itemRow(k, g, it, true))));
+  const alle = (kunde ? [kunde] : sichtbareKunden()).flatMap(k => k.gebaeude.flatMap(g =>
+    g.items.filter(i => i.typ === kt.id).map(it => ({ k, g, it }))));
   const wessen = kundenAnsicht() === 'alle' ? 'Alle Kunden' : 'Meine Kunden';
   app.innerHTML = `
     <div class="head"><h1>${kt.icon} Alle ${kt.name}</h1>
-      <p>${kunde ? esc(kunde.name) + ' · alle Gebäudeteile' : wessen + ' und Gebäudeteile'} · ${rows.length} Einträge</p></div>
-    <div class="list">${rows.length ? rows.join('') : `<div class="empty">Keine ${kt.name} vorhanden.</div>`}</div>`;
+      <p>${kunde ? esc(kunde.name) + ' · alle Gebäudeteile' : wessen + ' und Gebäudeteile'} · ${alle.length} Einträge</p></div>
+    ${alle.length ? suchLeiste(`${kt.name} durchsuchen …`) : ''}
+    <div id="treffer"></div>`;
+  trefferAnzeigen = () => {
+    if (!alle.length) return `<div class="list"><div class="empty">Keine ${kt.name} vorhanden.</div></div>`;
+    const w = suchWoerter(), t = sucheAktiv() ? trefferSortieren(alle.filter(x => itemPasst(x.k, x.g, x.it, w))) : alle;
+    return `${sucheAktiv() ? trefferZahl(t.length) : ''}<div class="list">${t.length ? t.map(x => itemRow(x.k, x.g, x.it, true)).join('')
+      : '<div class="empty">Nichts gefunden.</div>'}</div>`;
+  };
+  trefferZeigen();
 }
 
 // Statusanzeige eines einzelnen Bauteils
@@ -1540,9 +1623,12 @@ const PROTOKOLL_ARTEN = [
   ] },
   { id: 'steckdose', name: 'Steckdosen-Prüfung', kurz: 'Steckdosen', zeilenJeSeite: 15, spalten: [
     { k: 'ort', l: 'Ort / Stromkreis', breit: true, mitnehmen: true },
-    // Steckdosentyp: ein Feld in der App, im Formular ein Kreuz in der Spalte Schuko und/oder CEE
-    { k: 'dose', l: 'Steckdosentyp', auswahl: [['schuko', 'Schuko'], ['cee', 'CEE'], ['beide', 'Schuko + CEE']],
-      zellen: z => { const d = doseVon(z); return [d === 'schuko' || d === 'beide' ? 'X' : '', d === 'cee' || d === 'beide' ? 'X' : '']; } },
+    // Steckdosentyp: ein Feld in der App, im Formular ein Kreuz in der Spalte Schuko; in der Spalte CEE „16A“/„32A“
+    // (ältere Einträge „CEE“ ohne Stromstärke bleiben lesbar und ergeben weiterhin ein Kreuz)
+    { k: 'dose', l: 'Steckdosentyp', auswahl: [['schuko', 'Schuko'], ['cee16', 'CEE 16A'], ['cee32', 'CEE 32A'], ['beide', 'Schuko + CEE']],
+      alt: { cee: 'CEE (ohne Ampere-Angabe)' },
+      zellen: z => { const d = doseVon(z); return [d === 'schuko' || d === 'beide' ? 'X' : '',
+        d === 'cee16' ? '16A' : d === 'cee32' ? '32A' : d === 'cee' || d === 'beide' ? 'X' : '']; } },
     { k: 'schutz', l: 'Überstromschutzorgan', ph: 'z. B. B16' },
     { k: 'zlpe', l: 'ZI L/PE (Ω)', zahl: true },
     { k: 'ilpe', l: 'I L/PE (A)', zahl: true },
@@ -1602,6 +1688,7 @@ function eingabenSichern() {
   if (entsperrt()) speichern();
 }
 app.addEventListener('input', e => {
+  if (e.target.id === 'suchfeld') { suche.text = e.target.value; return trefferZeigen(); }
   const el = e.target, it = aktuellesItem(), prot = aktuellesProtokoll();
   if (!prot || !entsperrt()) return;
   if (el.dataset.pk) {
@@ -1617,6 +1704,8 @@ app.addEventListener('input', e => {
   else return;
   clearTimeout(eingabeTimer); eingabeTimer = setTimeout(eingabenSichern, 800);
 });
+// Enter im Suchfeld schließt auf dem Handy die Tastatur
+app.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.id === 'suchfeld') e.target.blur(); });
 app.addEventListener('change', e => {
   const d = e.target.dataset;
   if (e.target.matches('[data-pruefer]')) {
@@ -1705,10 +1794,12 @@ function viewProtokoll(k, g, kt, it, p) {
   const kopf = (l, key, extra = '') => `<label>${l}<input data-pk="${key}" value="${esc(p[key])}" ${extra}></label>`;
   // Alte Steckdosen-Zeilen einmalig auf den Steckdosentyp umstellen
   for (const z of p.zeilen) if (art.id === 'steckdose' && !z.dose && (z.schuko || z.cee)) { z.dose = doseVon(z); delete z.schuko; delete z.cee; }
-  const wahl = s => s.io ? [['', '–'], ['io', 'i.O.'], ['nio', 'n.i.O.']] : s.auswahl ? [['', '–'], ...s.auswahl] : null;
+  // Ein gespeicherter Wert, den es in der Auswahl nicht mehr gibt (z. B. altes „CEE“), bleibt sichtbar
+  const wahl = (s, z = {}) => s.io ? [['', '–'], ['io', 'i.O.'], ['nio', 'n.i.O.']]
+    : s.auswahl ? [['', '–'], ...s.auswahl, ...(z[s.k] && !s.auswahl.some(a => a[0] === z[s.k]) ? [[z[s.k], s.alt?.[z[s.k]] || z[s.k]]] : [])] : null;
   const eingabe = (z, s) => wahl(s)
     ? `<label>${esc(s.l)}<select data-z="${esc(z.id)}" data-k="${s.k}">
-        ${wahl(s).map(([v, t]) => `<option value="${v}" ${z[s.k] === v || (!z[s.k] && !v) ? 'selected' : ''}>${t}</option>`).join('')}
+        ${wahl(s, z).map(([v, t]) => `<option value="${esc(v)}" ${z[s.k] === v || (!z[s.k] && !v) ? 'selected' : ''}>${esc(t)}</option>`).join('')}
       </select></label>`
     : `<label class="${s.breit ? 'breit' : ''}">${esc(s.l)}<input data-z="${esc(z.id)}" data-k="${s.k}" value="${esc(z[s.k])}"
         ${s.zahl ? 'inputmode="decimal"' : ''} ${s.ph ? `placeholder="${esc(s.ph)}"` : ''} maxlength="60" autocomplete="off"></label>`;
@@ -2088,6 +2179,14 @@ app.addEventListener('click', e => {
     case 'nutzer-neu': return nutzerForm();
     case 'nutzer-verwalten': return nutzerVerwalten();
     case 'ansicht': localStorage.setItem(AKEY, id === 'alle' ? 'alle' : 'meine'); return render();
+    case 'filter': {
+      suche.filter = id || '';
+      app.querySelectorAll('[data-act="filter"]').forEach(x => {
+        const an = (x.dataset.id || '') === suche.filter;
+        x.classList.toggle('aktiv', an); x.setAttribute('aria-pressed', an);
+      });
+      return trefferZeigen();
+    }
     case 'kunde-neu': return kundeForm();
     case 'kunde-edit': return kundeForm(db.kunden.find(k => k.id === id));
     case 'kunde-del': return weg(db.kunden, k => `Kunde „${k.name}“ mit allen Gebäudeteilen und Einträgen löschen?`);
